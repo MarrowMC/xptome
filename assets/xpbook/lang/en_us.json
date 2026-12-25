@@ -14,7 +14,7 @@
   "config.xptome.retrieval_percentage": "Retrieval %",
   "config.xptome.retrieval_percentage.tooltip": "Percentage of stored XP returned when retrieving from the tome.",
   "config.xptome.retrieve_xp_orbs": "Retrieve as XP Orbs",
-  "config.xptome.retrieve_xp_orbs.tooltip": "Spawn retrieved XP as orbs (useful for Mending). Pending Marrow spawn_xp_orb support.",
+  "config.xptome.retrieve_xp_orbs.tooltip": "Spawn retrieved XP as orbs. Useful for repairing Mending gear.",
   "config.xptome.retrieve_until_next_level": "Retrieve Until Next Level",
   "config.xptome.retrieve_until_next_level.tooltip": "Retrieve only enough XP at a time to reach your next level.",
   "config.xptome.store_until_previous_level": "Store Until Previous Level",

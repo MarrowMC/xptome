@@ -1,7 +1,8 @@
 namespace xptome
 
-// Comprehensive unit, property, randomized conservation, codec, security,
-// UI layout, `@budget(max_heap_allocs: 0)`, and `marrow.SimHost` tests.
+// Comprehensive unit, property, randomized conservation, MCP1/NBT codec,
+// MITD content-pack, tooltip, XP orb, security, UI layout,
+// `@budget(max_heap_allocs: 0)`, and `marrow.SimHost` tests.
 
 @overflow(wrap)
 priv fn t_next_u64(mut s: u64) -> u64 {
@@ -119,6 +120,34 @@ priv fn t_interned_bytes(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, 
     })
 }
 
+priv fn t_set_tooltip_ctx(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, item_hash: u64, meta_id: u32, flags: u32, kind: u8) {
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+        let ctx: marrow.TooltipContext = marrow.tooltip_context_empty()
+        ctx.item_hash = item_hash
+        ctx.meta_id = meta_id
+        ctx.count = 1u32
+        ctx.flags = flags
+        ctx.kind = kind
+        marrow.sim_set_tooltip_context(mut st, .Some(ctx))
+    })
+}
+
+priv fn t_take_tooltip_lines(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> Vec<marrow.SimTooltipHookLine> {
+    std.sync.Shared.with_mutex<marrow.SimState, Vec<marrow.SimTooltipHookLine>>(sim, |mut st: marrow.SimState| -> Vec<marrow.SimTooltipHookLine> {
+        let out: Vec<marrow.SimTooltipHookLine> = Vec.new<marrow.SimTooltipHookLine>()
+        let i: u64 = 0u64
+        while i < st.tooltip.lines.len() {
+            out.push(marrow.SimTooltipHookLine {
+                text: st.tooltip.lines[i].text.clone()
+                rgba: st.tooltip.lines[i].rgba
+                flags: st.tooltip.lines[i].flags
+            })
+            i += 1u64
+        }
+        out
+    })
+}
+
 priv fn t_item_details_empty() -> marrow.SimItemDetails {
     marrow.SimItemDetails {
         details: marrow.item_details_empty()
@@ -172,13 +201,19 @@ priv fn t_hot_path_zero_alloc_probe() -> i32 {
 }
 
 // ---------------------------------------------------------------------------
-// 1. Content registration
+// 1. Content registration (MITD bar, dynamic foil, multi-tab, ITEM_NO_ANVIL)
 // ---------------------------------------------------------------------------
 
-test "content_registration_and_vanilla_tab_merge" {
+test "content_registration_mitd_bars_tabs_and_no_anvil" {
     let b: content.ContentPackBuilder = content.ContentPackBuilder.new()
     register_content(mut b)
-    let raw: Vec<u8> = b.finish()
+    let .Ok(raw) = b.finish_checked() else {
+        assert false
+        return
+    }
+    let hdr_flags: u32 = wire.get_u32_le(raw.view_of(), 8u64)
+    assert (hdr_flags & content.CONTENT_FLAG_ITEM_DISPLAY) != 0u32
+
     let .Some(tome) = content.find_item(raw.view_of(), xp_tome_hash()) else {
         assert false
         return
@@ -191,20 +226,25 @@ test "content_registration_and_vanilla_tab_merge" {
     assert tome.durability == 0u32
     assert tome.enchantability == 0u16
     assert tome.category == content.ITEM_PLAIN
+    assert (tome.flags & content.ITEM_NO_ANVIL) != 0u32
     assert (tome.flags & content.ITEM_GLINT) == 0u32
-    assert tome.tab_id == 0u32
+    assert tome.tab_id == content.CREATIVE_TAB_UNASSIGNED
 
     assert book.max_stack == 1u16
     assert book.durability == 0u32
+    assert (book.flags & content.ITEM_NO_ANVIL) != 0u32
+    // No static ITEM_GLINT so depleted xp_book (damage == 1395) does not glint.
+    assert (book.flags & content.ITEM_GLINT) == 0u32
     assert book.tab_id == content.CREATIVE_TAB_HIDDEN
-    assert (book.flags & content.ITEM_GLINT) != 0u32
 
     let .Ok(view) = content.ContentPackView.open(raw.view_of()) else {
         assert false
         return
     }
     assert view.count(content.TBL_ITEM) == 2u32
-    assert view.count(content.TBL_CREATIVE_TAB) == 1u32
+    assert view.count(content.TBL_CREATIVE_TAB) == 0u32
+    assert view.item_bar_count() == 2u32
+    assert view.item_tab_placement_count() == 2u32
 }
 
 // ---------------------------------------------------------------------------
@@ -272,7 +312,11 @@ test "xp_math_exact_tables_and_boundaries" {
         l += 1i32
     }
 
-    // Near-max level 21863 round-trip and vanilla f32 drift recovery (lvl 19 @ 0.99999988 -> 550).
+    // > 2^24 (20,000,000 and 100,000,000) and i32::MAX exact round-trip.
+    let (l20m, p20m): (i32, f32) = level_progress_for_xp(20_000_000i32)
+    assert player_xp_from_level_progress(l20m, p20m) == 20_000_000i32
+    let (l100m, p100m): (i32, f32) = level_progress_for_xp(100_000_000i32)
+    assert player_xp_from_level_progress(l100m, p100m) == 100_000_000i32
     let (ml, mp): (i32, f32) = level_progress_for_xp(MAX_XP_LIMIT)
     assert ml == MAX_I32_XP_LEVEL
     assert player_xp_from_level_progress(ml, mp) == MAX_XP_LIMIT
@@ -330,7 +374,7 @@ test "plan_tome_use_all_modes_and_edge_cases" {
     assert plan_tome_use(prev_t, 1i64, true, 30i32, 0.0f32) == .Store {
         amount: 107i32, new_stored: 107i32, new_player_xp: 1288i32
     }
-    let (l5, p5): (i32, f32) = level_progress_for_xp(60i32) // lvl 5 = 55, rem = 5
+    let (l5, p5): (i32, f32) = level_progress_for_xp(60i32)
     assert plan_tome_use(prev_t, 1i64, true, l5, p5) == .Store {
         amount: 5i32, new_stored: 5i32, new_player_xp: 55i32
     }
@@ -343,23 +387,20 @@ test "plan_tome_use_all_modes_and_edge_cases" {
         removed: 7i32, given: 7i32, new_stored: 93i32, new_player_xp: 7i32, new_player_level: 1i32
     }
     next_t.retrieval_percentage = 0.75f64
-    // Need 7, floor(7 / 0.75) = floor(9.333) = 9 removed, 7 given.
     assert plan_tome_use(next_t, 1i64, false, 0i32, 0.0f32) == .RetrieveDirect {
         removed: 9i32, given: 7i32, new_stored: 91i32, new_player_xp: 7i32, new_player_level: 1i32
     }
-    // Partial-drain: need 7, pct 0.5 -> wants 14, only 10 stored -> removes 10, gives floor(10*0.5)=5.
     next_t.stored_xp = 10i32
     next_t.retrieval_percentage = 0.5f64
     assert plan_tome_use(next_t, 1i64, false, 0i32, 0.0f32) == .RetrieveDirect {
         removed: 10i32, given: 5i32, new_stored: 0i32, new_player_xp: 5i32, new_player_level: 0i32
     }
-    // pct == 0.0 with retrieve_until_next_level matches upstream (0 removed, 0 given).
     next_t.retrieval_percentage = 0.0f64
     assert plan_tome_use(next_t, 1i64, false, 0i32, 0.0f32) == .RetrieveDirect {
         removed: 0i32, given: 0i32, new_stored: 10i32, new_player_xp: 0i32, new_player_level: 0i32
     }
 
-    // Retrieve all with retrieval_percentage = 0.75 on 100 -> 75, on 101 -> ceil(75.75) = 76, on 0.0 -> 0.
+    // Retrieve all with retrieval_percentage = 0.75 on 100 -> 75, on 101 -> 76, on 0.0 -> 0.
     let tax: EffectiveTome = base
     tax.stored_xp = 100i32
     tax.retrieval_percentage = 0.75f64
@@ -583,43 +624,35 @@ test "config_parsers_persistence_and_s2c_sync" {
 
     // S2C packet round-trip + fail-closed mutations.
     let pkt: [u8; 20] = encode_config_sync(cfg)
-    let .Some(dec) = decode_config_sync(pkt) else {
-        assert false
-        return
-    }
+    let .Some(dec) = decode_config_sync(pkt) else { assert false; return }
     assert config_eq(dec, cfg)
     assert decode_config_sync(pkt[0u64..19u64]) is .None
 
     let bad: [u8; 20] = pkt
     bad[0u64] = 0u8
     assert decode_config_sync(bad) is .None
-
     bad = pkt
     wire.put_u16_le(mut bad, 4u64, 2u16)
     assert decode_config_sync(bad) is .None
-
     bad = pkt
     wire.put_u16_le(mut bad, 6u64, 0x0008u16)
     assert decode_config_sync(bad) is .None
-
     bad = pkt
     wire.put_i32_le(mut bad, 8u64, 0i32)
     assert decode_config_sync(bad) is .None
-
     bad = pkt
     wire.put_u64_le(mut bad, 12u64, std.f64.NAN.to_bits())
     assert decode_config_sync(bad) is .None
-
     bad = pkt
     wire.put_u64_le(mut bad, 12u64, 1.5f64.to_bits())
     assert decode_config_sync(bad) is .None
 }
 
 // ---------------------------------------------------------------------------
-// 6. TomeData NBT / SNBT / MCP1 codec & sibling preservation
+// 6. TomeData NBT / SNBT / MCP1 codec, marrow:bar & lossless siblings
 // ---------------------------------------------------------------------------
 
-test "tome_data_mcp1_snbt_glint_and_sibling_preservation" {
+test "tome_data_mcp1_snbt_bar_and_lossless_siblings" {
     let empty: [u8; 0] = []
     let d: TomeData = TomeData {
         stored_xp: 1395i32
@@ -630,10 +663,18 @@ test "tome_data_mcp1_snbt_glint_and_sibling_preservation" {
         store_prev_override: .Some(true)
     }
 
-    // Seed base MCP1 with sibling `minecraft:custom_name` and `minecraft:custom_data` sibling key.
+    // Seed base MCP1 with styled custom_name (0x00-prefixed), lore, explicit glint_override=false,
+    // damage/max_damage (for strip_damage test), and sibling custom_data + legacy `xp`.
     let base_p: component.ComponentPatch = component.ComponentPatch.new()
-    let name_bytes: Vec<u8> = std.bytes.of_str("Arcane Vault")
-    base_p.set_key(component.KEY_CUSTOM_NAME, name_bytes.view_of())
+    let styled_name: [u8; 4] = [0u8, 8u8, 0u8, 0u8]
+    base_p.set_key(component.KEY_CUSTOM_NAME, styled_name)
+    let lore_raw: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    base_p.set_key(component.KEY_LORE, lore_raw)
+    let glint_false: [u8; 2] = [nbt.TAG_BYTE, 0u8]
+    base_p.set_key(KEY_GLINT_OVERRIDE, glint_false)
+    let dmg_raw: [u8; 4] = [0xF4u8, 0x01u8, 0u8, 0u8]
+    base_p.set_key(component.KEY_DAMAGE, dmg_raw)
+    base_p.set_key(component.KEY_MAX_DAMAGE, dmg_raw)
     let sib_doc: nbt.NbtDoc = nbt.NbtDoc.new()
     let _s1: u32 = sib_doc.put_string(sib_doc.root, "other:tag", "keep-me")
     let _s2: u32 = sib_doc.put_int(sib_doc.root, "xp", 42i32)
@@ -642,71 +683,50 @@ test "tome_data_mcp1_snbt_glint_and_sibling_preservation" {
     let base_raw: Vec<u8> = component.encode_patch(base_p)
 
     // Legacy `xp` tag is decoded when `xpbook:stored_xp` is absent.
-    let .Some(legacy) = decode_tome_from_mcp1(base_raw.view_of()) else {
-        assert false
-        return
-    }
+    let .Some(legacy) = decode_tome_from_mcp1(base_raw.view_of()) else { assert false; return }
     assert legacy.stored_xp == 42i32
 
-    // Write full TomeData -> preserves custom_name & other:tag, removes legacy xp, adds glint [1, 1].
-    let .Some(written) = write_tome_to_mcp1(base_raw.view_of(), d, "", "") else {
-        assert false
-        return
-    }
+    // Write full TomeData with strip_damage=true -> strips damage/max_damage, preserves all siblings,
+    // does NOT clobber explicit enchantment_glint_override=false, omits marrow:bar when max_xp_override is set.
+    let .Some(written) = write_tome_to_mcp1(base_raw.view_of(), d, 9999i32, true) else { assert false; return }
     assert component.is_valid_canonical_patch(written.view_of())
-    let .Some(rt) = decode_tome_from_mcp1(written.view_of()) else {
-        assert false
-        return
-    }
+    let .Some(rt) = decode_tome_from_mcp1(written.view_of()) else { assert false; return }
     assert tome_data_eq(rt, d)
 
-    let .Some(wp) = component.decode_patch(written.view_of()) else {
-        assert false
-        return
-    }
-    let .Some(cn) = wp.get_payload(component.KEY_CUSTOM_NAME) else {
-        assert false
-        return
-    }
-    assert std.bytes.eq(cn, "Arcane Vault")
-    let .Some(gl) = wp.get_payload(KEY_GLINT_OVERRIDE) else {
-        assert false
-        return
-    }
-    assert gl.len() == 2u64 && gl[0u64] == 1u8 && gl[1u64] == 1u8
+    let .Some(wp) = component.decode_patch(written.view_of()) else { assert false; return }
+    assert !wp.has_key(component.KEY_DAMAGE)
+    assert !wp.has_key(component.KEY_MAX_DAMAGE)
+    assert !wp.has_key(component.KEY_BAR)
+    let .Some(cn) = wp.get_payload(component.KEY_CUSTOM_NAME) else { assert false; return }
+    assert cn.len() == 4u64 && cn[0u64] == 0u8 && cn[1u64] == 8u8
+    assert wp.has_key(component.KEY_LORE)
+    let .Some(gl) = wp.get_payload(KEY_GLINT_OVERRIDE) else { assert false; return }
+    assert gl.len() == 2u64 && gl[0u64] == 1u8 && gl[1u64] == 0u8
 
     // Check sorted keys and preserved `other:tag` inside `minecraft:custom_data`.
-    let .Some(cd) = wp.get_payload(component.KEY_CUSTOM_DATA) else {
-        assert false
-        return
-    }
-    let cdoc: Option<nbt.NbtDoc> = match (try nbt.decode_nbt(cd, 32u32, 4096u32)) {
-        .Ok(d) => .Some(move d),
-        .Err(_) => .None,
-    }
-    let .Some(doc) = cdoc else {
-        assert false
-        return
-    }
+    let .Some(cd) = wp.get_payload(component.KEY_CUSTOM_DATA) else { assert false; return }
+    let .Ok(doc) = (try nbt.decode_nbt(cd, 32u32, 4096u32)) else { assert false; return }
     assert doc.get_field(doc.root, "other:tag").is_some()
     assert doc.get_field(doc.root, "xp").is_none()
-    let .Some((first_k, _)) = doc.compound_entry_at(doc.root, 0u32) else {
-        assert false
-        return
-    }
+    let .Some((first_k, _)) = doc.compound_entry_at(doc.root, 0u32) else { assert false; return }
     assert first_k == "other:tag"
 
-    // Emptying a plain tome clears custom_data AND glint, returning empty canonical MCP1.
-    let plain_full: TomeData = tome_data_empty()
-    plain_full.stored_xp = 100i32
-    let .Some(pf) = write_tome_to_mcp1(empty, plain_full, "", "") else {
-        assert false
-        return
-    }
-    let .Some(pe) = write_tome_to_mcp1(pf.view_of(), tome_data_empty(), "", "") else {
-        assert false
-        return
-    }
+    // Non-default cfg_max_xp writes `marrow:bar` (50% of 5000 -> width 6, yellow 0xFFFF00);
+    // default 1395 omits `marrow:bar`; emptying returns empty canonical MCP1.
+    let half: TomeData = tome_data_empty()
+    half.stored_xp = 2500i32
+    let .Some(hb) = write_tome_to_mcp1(empty, half, 5000i32, false) else { assert false; return }
+    let .Some(hp) = component.decode_patch(hb.view_of()) else { assert false; return }
+    let .Some(bp) = hp.get_payload(component.KEY_BAR) else { assert false; return }
+    assert bp.len() == 5u64 && bp[0u64] == 6u8
+    assert (wire.get_u32_le(bp, 1u64) & 0x00FF_FFFFu32) == 0x00FF_FF00u32
+
+    let .Some(def_b) = write_tome_to_mcp1(hb.view_of(), half, DEFAULT_MAX_XP, false) else { assert false; return }
+    let .Some(dp) = component.decode_patch(def_b.view_of()) else { assert false; return }
+    assert !dp.has_key(component.KEY_BAR)
+    assert !dp.has_key(KEY_GLINT_OVERRIDE)
+
+    let .Some(pe) = write_tome_to_mcp1(hb.view_of(), tome_data_empty(), 5000i32, false) else { assert false; return }
     assert component.is_empty_canonical_patch(pe.view_of())
 
     // SNBT decoding (including Unit `{}` and fail-closed invalid values).
@@ -721,72 +741,18 @@ test "tome_data_mcp1_snbt_glint_and_sibling_preservation" {
     assert decode_tome_from_snbt("{\"xpbook:max_xp\":0}") is .None
     assert decode_tome_from_snbt("{\"xpbook:retrieval_percentage\":1.5d}") is .None
     assert decode_tome_from_snbt("{broken") is .None
+
+    // Corrupt MCP1 fails closed.
+    let junk: [u8; 6] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8]
+    assert decode_tome_from_mcp1(junk) is .None
+    assert write_tome_to_mcp1(junk, tome_data_empty(), DEFAULT_MAX_XP, false) is .None
 }
 
 // ---------------------------------------------------------------------------
-// 7. Save blob (`XPTM0001`) round-trip & corruption rejection
+// 7. Tooltips & `HOOK_ITEM_TOOLTIP` + `TooltipDisplay`
 // ---------------------------------------------------------------------------
 
-test "save_meta_blob_roundtrip_and_corrupt_rejection" {
-    let t: component.ComponentInternTable = component.ComponentInternTable.new_blood_range()
-    let empty: [u8; 0] = []
-    let d1: TomeData = tome_data_empty()
-    d1.stored_xp = 100i32
-    let d2: TomeData = tome_data_empty()
-    d2.stored_xp = 1395i32
-    let .Some(b1) = write_tome_to_mcp1(empty, d1, "", "") else { assert false; return }
-    let .Some(b2) = write_tome_to_mcp1(empty, d2, "", "") else { assert false; return }
-    let .Some(id1) = t.intern_canonical(b1.view_of()) else { assert false; return }
-    let .Some(id2) = t.intern_canonical(b2.view_of()) else { assert false; return }
-
-    let blob: Vec<u8> = encode_meta_blob(t)
-    let .Some(rt) = decode_meta_blob(blob.view_of()) else {
-        assert false
-        return
-    }
-    assert rt.len() == 2u64
-    assert rt.contains(id1) && rt.contains(id2)
-
-    // Truncated.
-    assert decode_meta_blob(blob.view_of()[0u64..10u64]) is .None
-    assert decode_meta_blob(blob.view_of()[0u64..(blob.len() - 1u64)]) is .None
-
-    // Flipped payload byte (checksum mismatch).
-    let flip: Vec<u8> = blob.clone()
-    flip[flip.len() - 1u64] = flip[flip.len() - 1u64] ^ 1u8
-    assert decode_meta_blob(flip.view_of()) is .None
-
-    // Bad magic / version / reserved.
-    let bm: Vec<u8> = blob.clone()
-    bm[0u64] = 0u8
-    assert decode_meta_blob(bm.view_of()) is .None
-    let bv: Vec<u8> = blob.clone()
-    wire.put_u32_le(mut bv.view_of_mut(), 4u64, 99u32)
-    assert decode_meta_blob(bv.view_of()) is .None
-    let br: Vec<u8> = blob.clone()
-    wire.put_u32_le(mut br.view_of_mut(), 12u64, 1u32)
-    assert decode_meta_blob(br.view_of()) is .None
-
-    // Trailing byte (even with updated checksum).
-    let tr_b: Vec<u8> = blob.clone()
-    tr_b.push(0u8)
-    let new_dig: u64 = std.hash.xxh64(tr_b.view_of()[SAVE_META_HEADER_BYTES..tr_b.len()], 0u64)
-    wire.put_u64_le(mut tr_b.view_of_mut(), 16u64, new_dig)
-    assert decode_meta_blob(tr_b.view_of()) is .None
-
-    // JVM-range meta_id rejected even with valid checksum.
-    let jvm_b: Vec<u8> = blob.clone()
-    wire.put_u32_le(mut jvm_b.view_of_mut(), SAVE_META_HEADER_BYTES, 7u32)
-    let jdig: u64 = std.hash.xxh64(jvm_b.view_of()[SAVE_META_HEADER_BYTES..jvm_b.len()], 0u64)
-    wire.put_u64_le(mut jvm_b.view_of_mut(), 16u64, jdig)
-    assert decode_meta_blob(jvm_b.view_of()) is .None
-}
-
-// ---------------------------------------------------------------------------
-// 8. Tooltips, commands, and config screen layout
-// ---------------------------------------------------------------------------
-
-test "tooltip_colors_lines_and_visibility" {
+test "tooltip_colors_visibility_and_simhost_hook" {
     assert stored_xp_color(0i32, 1000i32) == .Green
     assert stored_xp_color(899i32, 1000i32) == .Green
     assert stored_xp_color(900i32, 1000i32) == .Yellow
@@ -797,33 +763,97 @@ test "tooltip_colors_lines_and_visibility" {
 
     let sim = marrow.sim_new()
     defer marrow.sim_close(move sim)
+    let tome_h: u64 = xp_tome_hash()
+    let book_h: u64 = xp_book_hash()
+    let empty: [u8; 0] = []
+
     provide { marrow.SimHost(sim) } {
-        let eff: EffectiveTome = EffectiveTome {
+        on_init()
+
+        // Empty tome (meta_id = 0) -> 3 lines (gray, gray, green 0/1395), AFTER_TITLE.
+        t_set_tooltip_ctx(sim, tome_h, 0u32, 0u32, marrow.TOOLTIP_KIND_LINES)
+        on_item_tooltip()
+        let l0: Vec<marrow.SimTooltipHookLine> = t_take_tooltip_lines(sim)
+        assert l0.len() == 3u64
+        assert l0[0u64].rgba == 0xAAAA_AAFFu32 && l0[0u64].flags == marrow.TOOLTIP_STYLE_AFTER_TITLE
+        assert l0[2u64].text == "0/1395 XP stored" && l0[2u64].rgba == 0x55FF_55FFu32
+
+        // TOOLTIP_KIND_NAME is ignored.
+        t_set_tooltip_ctx(sim, tome_h, 0u32, 0u32, marrow.TOOLTIP_KIND_NAME)
+        on_item_tooltip()
+        assert t_take_tooltip_lines(sim).is_empty()
+
+        // Full tome with all 3 mode flags -> 4 lines (prev, next, aqua orbs, red 1395/1395).
+        let d: TomeData = TomeData {
             stored_xp: 1395i32
-            max_xp: 1395i32
-            retrieval_percentage: 1.0f64
-            retrieve_xp_orbs: true
-            retrieve_until_next_level: true
-            store_until_previous_level: true
+            max_xp_override: .None
+            retrieval_pct_override: .None
+            retrieve_orbs_override: .Some(true)
+            retrieve_next_override: .Some(true)
+            store_prev_override: .Some(true)
         }
-        let lines: Vec<TooltipLine> = build_tome_tooltip_lines(eff, tooltip_visibility_all())
-        assert lines.len() == 4u64
-        assert lines[0u64].color == .Gray
-        assert lines[0u64].text == "Sneak + right-click to store at most one level of XP"
-        assert lines[1u64].text == "Right-click to retrieve at most one level of XP"
-        assert lines[2u64].color == .Aqua && lines[2u64].text == "Creates XP orbs"
-        assert lines[3u64].color == .Red && lines[3u64].text == "1395/1395 XP stored"
-        assert tooltip_line_rich(lines[3u64]) == "§c1395/1395 XP stored"
+        let .Some(m_full) = write_tome_to_mcp1(empty, d, DEFAULT_MAX_XP, false) else { assert false; return }
+        marrow.sim_set_component_bytes(sim, 11u32, 0u64, m_full.view_of())
+        t_set_tooltip_ctx(sim, tome_h, 11u32, 0u32, marrow.TOOLTIP_KIND_LINES)
+        on_item_tooltip()
+        let lf: Vec<marrow.SimTooltipHookLine> = t_take_tooltip_lines(sim)
+        assert lf.len() == 4u64
+        assert lf[0u64].text == "Sneak + right-click to store at most one level of XP"
+        assert lf[1u64].text == "Right-click to retrieve at most one level of XP"
+        assert lf[2u64].text == "Creates XP orbs" && lf[2u64].rgba == 0x55FF_FFFFu32
+        assert lf[3u64].text == "1395/1395 XP stored" && lf[3u64].rgba == 0xFF55_55FFu32
 
-        let hidden: TooltipVisibility = tooltip_visibility_all()
-        hidden.hide_all = true
-        assert build_tome_tooltip_lines(eff, hidden).is_empty()
+        // 90% full (1256/1395) -> yellow.
+        let dy: TomeData = tome_data_empty()
+        dy.stored_xp = 1256i32
+        let .Some(m_yel) = write_tome_to_mcp1(empty, dy, DEFAULT_MAX_XP, false) else { assert false; return }
+        marrow.sim_set_component_bytes(sim, 12u32, 0u64, m_yel.view_of())
+        t_set_tooltip_ctx(sim, tome_h, 12u32, 0u32, marrow.TOOLTIP_KIND_LINES)
+        on_item_tooltip()
+        let ly: Vec<marrow.SimTooltipHookLine> = t_take_tooltip_lines(sim)
+        assert ly.len() == 3u64 && ly[2u64].rgba == 0xFFFF_55FFu32
 
-        let old_l: Vec<TooltipLine> = build_old_book_tooltip_lines(395u32, tooltip_visibility_all())
-        assert old_l.len() == 1u64
-        assert old_l[0u64].color == .Gray && old_l[0u64].text == "1000/1395 XP stored"
+        // TOOLTIP_FLAG_HIDE_TOOLTIP hides in Survival, still shows when CREATIVE flag is set.
+        t_set_tooltip_ctx(sim, tome_h, 11u32, marrow.TOOLTIP_FLAG_HIDE_TOOLTIP, marrow.TOOLTIP_KIND_LINES)
+        on_item_tooltip()
+        assert t_take_tooltip_lines(sim).is_empty()
+        t_set_tooltip_ctx(sim, tome_h, 11u32, marrow.TOOLTIP_FLAG_HIDE_TOOLTIP | marrow.TOOLTIP_FLAG_CREATIVE, marrow.TOOLTIP_KIND_LINES)
+        on_item_tooltip()
+        assert t_take_tooltip_lines(sim).len() == 4u64
+
+        // `minecraft:tooltip_display` `hidden_components: ["minecraft:custom_data"]` suppresses lines.
+        let td_doc: nbt.NbtDoc = nbt.NbtDoc.new()
+        let lst: u32 = td_doc.new_list(nbt.TAG_STRING)
+        let s_cd: u32 = td_doc.new_string(component.KEY_CUSTOM_DATA)
+        assert td_doc.list_push(lst, s_cd)
+        assert td_doc.put_child(td_doc.root, "hidden_components", lst)
+        let td_nbt: Vec<u8> = nbt.encode_nbt(td_doc)
+        let hp: component.ComponentPatch = component.ComponentPatch.new()
+        hp.set_key(component.KEY_TOOLTIP_DISPLAY, td_nbt.view_of())
+        let hraw: Vec<u8> = component.encode_patch(hp)
+        marrow.sim_set_component_bytes(sim, 13u32, 0u64, hraw.view_of())
+        t_set_tooltip_ctx(sim, tome_h, 13u32, 0u32, marrow.TOOLTIP_KIND_LINES)
+        on_item_tooltip()
+        assert t_take_tooltip_lines(sim).is_empty()
+
+        // Legacy `xpbook:xp_book` with damage = 395 -> "1000/1395 XP stored" (gray).
+        let bdet: marrow.SimItemDetails = t_item_details_empty()
+        bdet.details.max_stack = 1u32
+        bdet.details.max_damage = 1395u32
+        bdet.details.damage = 395u32
+        marrow.sim_set_item_details_for(sim, book_h, 14u32, move bdet)
+        t_set_tooltip_ctx(sim, book_h, 14u32, 0u32, marrow.TOOLTIP_KIND_LINES)
+        on_item_tooltip()
+        let lb: Vec<marrow.SimTooltipHookLine> = t_take_tooltip_lines(sim)
+        assert lb.len() == 1u64 && lb[0u64].text == "1000/1395 XP stored" && lb[0u64].rgba == 0xAAAA_AAFFu32
+
+        on_shutdown()
     }
 }
+
+// ---------------------------------------------------------------------------
+// 8. Commands & config screen layout
+// ---------------------------------------------------------------------------
 
 test "commands_permissions_and_bounds" {
     assert starts_with_xptome_command("xptome")
@@ -835,7 +865,6 @@ test "commands_permissions_and_bounds" {
     let r_other: CommandResult = eval_server_command(mut cfg, "time set day", 4u32)
     assert !r_other.handled
 
-    // Non-op can read, cannot mutate.
     let r_st: CommandResult = eval_server_command(mut cfg, "xptome status", 0u32)
     assert r_st.handled && !r_st.denied && !r_st.changed
     let r_get: CommandResult = eval_server_command(mut cfg, "xptome get max_xp", 0u32)
@@ -848,7 +877,6 @@ test "commands_permissions_and_bounds" {
     let r_deny_rld: CommandResult = eval_server_command(mut cfg, "xptome reload", 1u32)
     assert r_deny_rld.handled && r_deny_rld.denied && !r_deny_rld.reload_requested
 
-    // Op level 2 can mutate, reset, and reload.
     let r_ok: CommandResult = eval_server_command(mut cfg, "xptome set max_xp 2920", 2u32)
     assert r_ok.handled && !r_ok.denied && r_ok.changed && cfg.max_xp == 2920i32
     let r_bad: CommandResult = eval_server_command(mut cfg, "xptome set retrieval_percentage 2.0", 4u32)
@@ -858,7 +886,6 @@ test "commands_permissions_and_bounds" {
     let r_rst: CommandResult = eval_server_command(mut cfg, "xptome reset", 2u32)
     assert r_rst.handled && r_rst.changed && cfg.max_xp == 1395i32
 
-    // Oversized command rejected cleanly.
     let huge: str = "xptome get "
     let i: u32 = 0u32
     while i < 300u32 {
@@ -902,9 +929,9 @@ test "config_screen_layout_and_numeric_input" {
     let draft: ConfigUiDraft = config_ui_draft_from(config_default())
     draft.max_xp_focused = true
     let none: [u32; 0] = []
-    edit_max_xp_text(mut draft, none, true, false) // "139"
+    edit_max_xp_text(mut draft, none, true, false)
     assert draft.max_xp_text == "139" && draft.max_xp_valid && draft.cfg.max_xp == 139i32
-    let typed: [u32; 3] = [65u32, 48u32, 53u32] // 'A' ignored, '0', '5' -> "13905"
+    let typed: [u32; 3] = [65u32, 48u32, 53u32]
     edit_max_xp_text(mut draft, typed, false, true)
     assert draft.max_xp_text == "13905" && draft.cfg.max_xp == 13905i32 && !draft.max_xp_focused
 
@@ -919,7 +946,7 @@ test "config_screen_layout_and_numeric_input" {
 // 9. Full `marrow.SimHost` hook integration tests
 // ---------------------------------------------------------------------------
 
-test "simhost_store_retrieve_independent_tomes_offhand_and_reload" {
+test "simhost_store_retrieve_orbs_siblings_exact_xp_and_legacy" {
     let sim = marrow.sim_new()
     defer marrow.sim_close(move sim)
     let pid: u32 = 42u32
@@ -932,26 +959,38 @@ test "simhost_store_retrieve_independent_tomes_offhand_and_reload" {
         on_init()
         on_world_load()
 
-        // Put two independent empty XP Tomes in slots 0 and 1, and one in offhand (40).
+        // Two independent empty XP Tomes in slots 0 and 1, plus offhand (40).
         assert marrow.WorldWrite.set_player_slot(pid, 0u16, t_stack(tome_h, 1i64, 0u32))
         assert marrow.WorldWrite.set_player_slot(pid, 1u16, t_stack(tome_h, 1i64, 0u32))
         assert marrow.WorldWrite.set_player_slot(pid, SLOT_OFFHAND, t_stack(tome_h, 1i64, 0u32))
         t_set_selected_slot(sim, pid, 0u32)
         t_set_player_xp(sim, pid, 30i32, 0.0f32, 1395i32)
 
-        // Block-targeted `useOn` (face = 1) must be ignored so chests/bookshelves work.
+        // Block-targeted `useOn` (face = 1) and all non-`use` sub-event flags must be ignored.
         t_set_event(sim, t_make_use_event(pid, tome_h, true, false, 1u8, 0u32))
         on_item_action()
         assert !t_was_cancelled(sim)
 
-        // Entity-interact must be ignored.
-        let eev: marrow.EventContext = t_make_use_event(pid, tome_h, true, false, 255u8, 0u32)
-        eev.flags = eev.flags | marrow.EV_FLAG_ENTITY_INTERACT
-        t_set_event(sim, eev)
-        on_item_action()
-        assert !t_was_cancelled(sim)
+        let ignored: [u32; 7] = [
+            marrow.EV_FLAG_ENTITY_INTERACT,
+            marrow.EV_FLAG_ITEM_FINISH_USE,
+            marrow.EV_FLAG_ITEM_USE_TICK,
+            marrow.EV_FLAG_ITEM_RELEASE_USE,
+            marrow.EV_FLAG_USE_FIRST,
+            marrow.EV_FLAG_ITEM_STACK_ON_ME,
+            marrow.EV_FLAG_ITEM_STACK_ON_OTHER,
+        ]
+        let fi: u64 = 0u64
+        while fi < ignored.len() {
+            let iev: marrow.EventContext = t_make_use_event(pid, tome_h, true, false, 255u8, 0u32)
+            iev.flags = iev.flags | ignored[fi]
+            t_set_event(sim, iev)
+            on_item_action()
+            assert !t_was_cancelled(sim)
+            fi += 1u64
+        }
 
-        // Sneak + right-click (in-air `use`, face = 255) stores 1395 into slot 0.
+        // Sneak + RMB stores 1395 into slot 0.
         t_set_event(sim, t_make_use_event(pid, tome_h, true, false, 255u8, 0u32))
         on_item_action()
         assert t_was_cancelled(sim)
@@ -961,74 +1000,100 @@ test "simhost_store_retrieve_independent_tomes_offhand_and_reload" {
         let s0: marrow.StackHandle = marrow.WorldRead.player_slot_get(pid, 0u16)
         let s1: marrow.StackHandle = marrow.WorldRead.player_slot_get(pid, 1u16)
         let mid0: u32 = (s0.aux_val & 0xFFFF_FFFFu64).to_u32()
-        assert mid0 >= component.BLOOD_META_ID_MIN
-        assert s1.aux_val == 0u64 // slot 1 stays completely independent!
+        assert mid0 != 0u32 && mid0 != META_ID_INVALID
+        assert s1.aux_val == 0u64
         let .Some(raw0) = t_interned_bytes(sim, mid0) else { assert false; return }
         let .Some(td0) = decode_tome_from_mcp1(raw0.view_of()) else { assert false; return }
         assert td0.stored_xp == 1395i32
-
         let .Some(snd0) = t_last_sound(sim) else { assert false; return }
-        assert snd0.sound_hash == h.sound_orb_pickup
-        assert snd0.flags == wire.SOUND_SRC_PLAYERS
-        assert snd0.volume == 0.1f32
+        assert snd0.sound_hash == h.sound_orb_pickup && snd0.flags == wire.SOUND_SRC_PLAYERS && snd0.volume == 0.1f32
 
         // Store 315 (level 15) into offhand tome (slot 40).
         t_set_player_xp(sim, pid, 15i32, 0.0f32, 315i32)
         t_set_event(sim, t_make_use_event(pid, tome_h, true, true, 255u8, 0u32))
         on_item_action()
         assert t_was_cancelled(sim)
-        let s40: marrow.StackHandle = marrow.WorldRead.player_slot_get(pid, SLOT_OFFHAND)
-        let mid40: u32 = (s40.aux_val & 0xFFFF_FFFFu64).to_u32()
+        let mid40: u32 = (marrow.WorldRead.player_slot_get(pid, SLOT_OFFHAND).aux_val & 0xFFFF_FFFFu64).to_u32()
         assert mid40 != 0u32 && mid40 != mid0
-        let .Some(raw40) = t_interned_bytes(sim, mid40) else { assert false; return }
-        let .Some(td40) = decode_tome_from_mcp1(raw40.view_of()) else { assert false; return }
-        assert td40.stored_xp == 315i32
 
-        // Save, open config screen (session-only), shutdown, re-init, world load -> meta preserved, no ghost screen.
-        on_world_save()
-        t_set_command(sim, pid, "xptome config", 0u32)
-        on_client_command()
-        assert t_was_cancelled(sim)
-        on_shutdown()
-        on_init()
-        on_world_load()
-
-        // Retrieve slot 0 -> exact level 30 (1395), tome resets to meta_id 0 (no glint).
+        // Retrieve slot 0 -> exact level 30 (1395), tome resets to meta_id 0.
         t_set_event(sim, t_make_use_event(pid, tome_h, false, false, 255u8, mid0))
         on_item_action()
         assert t_was_cancelled(sim)
         let (lv1, _pr1, tot1): (i32, f32, i32) = marrow.WorldRead.player_xp(pid)
         assert lv1 == 30i32 && tot1 == 1395i32
-        let s0_after: marrow.StackHandle = marrow.WorldRead.player_slot_get(pid, 0u16)
-        assert s0_after.aux_val == 0u64
+        assert marrow.WorldRead.player_slot_get(pid, 0u16).aux_val == 0u64
         let .Some(snd1) = t_last_sound(sim) else { assert false; return }
-        assert snd1.sound_hash == h.sound_levelup
-        assert snd1.volume == 0.75f32 && snd1.pitch == 1.0f32
+        assert snd1.sound_hash == h.sound_levelup && snd1.volume == 0.75f32 && snd1.pitch == 1.0f32
 
-        // Drifting totalExperience: player at level 27 (1089) with stale totalExperience = 1395
-        // stores ONLY 1089 (never 1395!).
+        // Drifting totalExperience: level 27 (1089) with stale totalExperience = 1395 stores ONLY 1089.
         t_set_player_xp(sim, pid, 27i32, 0.0f32, 1395i32)
         t_set_selected_slot(sim, pid, 1u32)
         t_set_event(sim, t_make_use_event(pid, tome_h, true, false, 255u8, 0u32))
         on_item_action()
         assert t_was_cancelled(sim)
-        let s1_after: marrow.StackHandle = marrow.WorldRead.player_slot_get(pid, 1u16)
-        let mid1: u32 = (s1_after.aux_val & 0xFFFF_FFFFu64).to_u32()
+        let mid1: u32 = (marrow.WorldRead.player_slot_get(pid, 1u16).aux_val & 0xFFFF_FFFFu64).to_u32()
         let .Some(raw1) = t_interned_bytes(sim, mid1) else { assert false; return }
         let .Some(td1) = decode_tome_from_mcp1(raw1.view_of()) else { assert false; return }
         assert td1.stored_xp == 1089i32
+        let (lv27_after, _pr27, tot27_after): (i32, f32, i32) = marrow.WorldRead.player_xp(pid)
+        assert lv27_after == 0i32 && tot27_after == 0i32
 
-        // `retrieve_xp_orbs = true` fails closed without draining the tome.
+        // `retrieve_xp_orbs = true` spawns exact 1089 XP orb(s), empties tome, and skips PLAYER_LEVELUP!
         t_set_command(sim, pid, "xptome set retrieve_xp_orbs true", 2u32)
         on_command_exec()
         assert t_was_cancelled(sim)
         let sc_before: u64 = t_sound_count(sim)
         t_set_event(sim, t_make_use_event(pid, tome_h, false, false, 255u8, mid1))
         on_item_action()
-        assert !t_was_cancelled(sim)
-        assert marrow.WorldRead.player_slot_get(pid, 1u16).aux_val == mid1.to_u64()
+        assert t_was_cancelled(sim)
+        assert marrow.WorldRead.player_slot_get(pid, 1u16).aux_val == 0u64
         assert t_sound_count(sim) == sc_before
+        let orb_amt: i32 = std.sync.Shared.with_mutex<marrow.SimState, i32>(sim, |mut st: marrow.SimState| -> i32 {
+            if st.xp.spawned_orbs.len() == 1u64 { st.xp.spawned_orbs[0u64].amount } else { -1i32 }
+        })
+        assert orb_amt == 1089i32
         t_set_command(sim, pid, "xptome set retrieve_xp_orbs false", 2u32)
+        on_command_exec()
+
+        // Exact 550 XP -> level 20 (no L-1 drift) and 20,000,000 XP -> zero dupe.
+        let empty: [u8; 0] = []
+        let d550: TomeData = tome_data_empty()
+        d550.stored_xp = 550i32
+        let .Some(r550) = write_tome_to_mcp1(empty, d550, DEFAULT_MAX_XP, false) else { assert false; return }
+        marrow.sim_set_component_bytes(sim, 55u32, 0u64, r550.view_of())
+        assert marrow.WorldWrite.set_player_slot(pid, 0u16, t_stack(tome_h, 1i64, 55u32))
+        t_set_selected_slot(sim, pid, 0u32)
+        t_set_player_xp(sim, pid, 0i32, 0.0f32, 0i32)
+        t_set_event(sim, t_make_use_event(pid, tome_h, false, false, 255u8, 55u32))
+        on_item_action()
+        assert t_was_cancelled(sim)
+        let (lv20, _pr20, tot20): (i32, f32, i32) = marrow.WorldRead.player_xp(pid)
+        assert lv20 == 20i32 && tot20 == 550i32
+
+        t_set_command(sim, pid, "xptome set max_xp 50000000", 2u32)
+        on_command_exec()
+        let d20m: TomeData = tome_data_empty()
+        d20m.stored_xp = 20_000_000i32
+        let .Some(r20m) = write_tome_to_mcp1(empty, d20m, 50_000_000i32, false) else { assert false; return }
+        marrow.sim_set_component_bytes(sim, 56u32, 0u64, r20m.view_of())
+        assert marrow.WorldWrite.set_player_slot(pid, 0u16, t_stack(tome_h, 1i64, 56u32))
+        t_set_player_xp(sim, pid, 0i32, 0.0f32, 0i32)
+        t_set_event(sim, t_make_use_event(pid, tome_h, false, false, 255u8, 56u32))
+        on_item_action()
+        assert t_was_cancelled(sim)
+        let (l20m, p20m, tot20m): (i32, f32, i32) = marrow.WorldRead.player_xp(pid)
+        assert tot20m == 20_000_000i32
+        assert player_xp_from_level_progress(l20m, p20m) == 20_000_000i32
+        // Store right back -> exact 20,000,000, zero dupe!
+        t_set_event(sim, t_make_use_event(pid, tome_h, true, false, 255u8, 0u32))
+        on_item_action()
+        assert t_was_cancelled(sim)
+        let mid20m: u32 = (marrow.WorldRead.player_slot_get(pid, 0u16).aux_val & 0xFFFF_FFFFu64).to_u32()
+        let .Some(raw20m) = t_interned_bytes(sim, mid20m) else { assert false; return }
+        let .Some(td20m) = decode_tome_from_mcp1(raw20m.view_of()) else { assert false; return }
+        assert td20m.stored_xp == 20_000_000i32
+        t_set_command(sim, pid, "xptome reset", 2u32)
         on_command_exec()
 
         // Stacked count = 2 is rejected.
@@ -1044,7 +1109,7 @@ test "simhost_store_retrieve_independent_tomes_offhand_and_reload" {
         vit.health = 0.0f32
         vit.game_mode = marrow.GAME_MODE_SURVIVAL
         marrow.sim_set_player_vitals(sim, pid, .Some(vit))
-        t_set_selected_slot(sim, pid, 0u32)
+        t_set_selected_slot(sim, pid, 1u32)
         t_set_event(sim, t_make_use_event(pid, tome_h, true, false, 255u8, 0u32))
         on_item_action()
         assert !t_was_cancelled(sim)
@@ -1059,15 +1124,24 @@ test "simhost_store_retrieve_independent_tomes_offhand_and_reload" {
         vit.game_mode = marrow.GAME_MODE_CREATIVE
         marrow.sim_set_player_vitals(sim, pid, .Some(vit))
 
-        // Legacy `xpbook:xp_book` conversion (damage = 500 -> 895 XP stored + CHICKEN_EGG sound).
-        assert marrow.WorldWrite.set_player_slot(pid, 3u16, t_stack(book_h, 1i64, 0u32))
+        // Legacy `xpbook:xp_book` conversion preserves sibling custom_name & lore, strips damage/max_damage.
+        let bp: component.ComponentPatch = component.ComponentPatch.new()
+        let bname: Vec<u8> = std.bytes.of_str("Heirloom Book")
+        bp.set_key(component.KEY_CUSTOM_NAME, bname.view_of())
+        let dmg_b: [u8; 4] = [0xF4u8, 0x01u8, 0u8, 0u8]
+        bp.set_key(component.KEY_DAMAGE, dmg_b)
+        let mdmg_b: [u8; 4] = [0x73u8, 0x05u8, 0u8, 0u8]
+        bp.set_key(component.KEY_MAX_DAMAGE, mdmg_b)
+        let braw: Vec<u8> = component.encode_patch(bp)
+        marrow.sim_set_component_bytes(sim, 77u32, 0u64, braw.view_of())
+        assert marrow.WorldWrite.set_player_slot(pid, 3u16, t_stack(book_h, 1i64, 77u32))
         let bdet: marrow.SimItemDetails = t_item_details_empty()
         bdet.details.max_stack = 1u32
         bdet.details.max_damage = 1395u32
         bdet.details.damage = 500u32
         marrow.sim_set_player_item_details(sim, pid, 3u16, move bdet)
         t_set_selected_slot(sim, pid, 3u32)
-        t_set_event(sim, t_make_use_event(pid, book_h, false, false, 255u8, 0u32))
+        t_set_event(sim, t_make_use_event(pid, book_h, false, false, 255u8, 77u32))
         on_item_action()
         assert t_was_cancelled(sim)
         let s3: marrow.StackHandle = marrow.WorldRead.player_slot_get(pid, 3u16)
@@ -1075,52 +1149,36 @@ test "simhost_store_retrieve_independent_tomes_offhand_and_reload" {
         let .Some(raw3) = t_interned_bytes(sim, (s3.aux_val & 0xFFFF_FFFFu64).to_u32()) else { assert false; return }
         let .Some(td3) = decode_tome_from_mcp1(raw3.view_of()) else { assert false; return }
         assert td3.stored_xp == 895i32
+        let .Some(p3) = component.decode_patch(raw3.view_of()) else { assert false; return }
+        assert p3.has_key(component.KEY_CUSTOM_NAME)
+        assert !p3.has_key(component.KEY_DAMAGE) && !p3.has_key(component.KEY_MAX_DAMAGE)
         let .Some(snd3) = t_last_sound(sim) else { assert false; return }
         assert snd3.sound_hash == h.sound_chicken_egg
 
-        // JVM-originated meta_id (7) read via ITEM_TEXT_CUSTOM_DATA + plain custom_name preserved.
-        assert marrow.WorldWrite.set_player_slot(pid, 4u16, t_stack(tome_h, 1i64, 7u32))
-        let jdet: marrow.SimItemDetails = t_item_details_empty()
-        jdet.details.max_stack = 1u32
-        jdet.details.flags = marrow.ITEM_FLAG_CUSTOM_NAME
-        jdet.custom_name = "My Tome"
-        marrow.sim_item_set_custom_data(mut jdet, "{\"xpbook:stored_xp\":100,\"other:k\":9}")
-        marrow.sim_set_player_item_details(sim, pid, 4u16, move jdet)
+        // Unknown/unreadable non-zero meta_id fails closed without wiping the stack or XP.
+        assert marrow.WorldWrite.set_player_slot(pid, 4u16, t_stack(tome_h, 1i64, 9999u32))
         t_set_selected_slot(sim, pid, 4u32)
-        t_set_player_xp(sim, pid, 0i32, 0.0f32, 0i32)
-        t_set_event(sim, t_make_use_event(pid, tome_h, false, false, 255u8, 7u32))
+        t_set_player_xp(sim, pid, 10i32, 0.0f32, 160i32)
+        t_set_event(sim, t_make_use_event(pid, tome_h, true, false, 255u8, 9999u32))
         on_item_action()
-        assert t_was_cancelled(sim)
-        let (_lj, _pj, totj): (i32, f32, i32) = marrow.WorldRead.player_xp(pid)
-        assert totj == 100i32
-        let s4: marrow.StackHandle = marrow.WorldRead.player_slot_get(pid, 4u16)
-        let .Some(raw4) = t_interned_bytes(sim, (s4.aux_val & 0xFFFF_FFFFu64).to_u32()) else { assert false; return }
-        let .Some(p4) = component.decode_patch(raw4.view_of()) else { assert false; return }
-        assert p4.get_payload(component.KEY_CUSTOM_NAME).is_some()
-        assert p4.get_payload(KEY_GLINT_OVERRIDE).is_none()
+        assert !t_was_cancelled(sim)
+        assert marrow.WorldRead.player_slot_get(pid, 4u16).aux_val == 9999u64
 
-        // Corrupt save blob fails closed on `on_world_load` without trapping.
-        let junk: [u8; 6] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8]
-        assert marrow.Save.save_blob(SAVE_KEY_META, junk)
-        on_world_load()
         on_shutdown()
     }
 }
 
-test "simhost_lifecycle_ui_two_step_escape_net_and_oversized_custom_data" {
+test "simhost_lifecycle_ui_two_step_escape_and_net" {
     let sim = marrow.sim_new()
     defer marrow.sim_close(move sim)
     let pid: u32 = 7u32
     let _eid = marrow.sim_add_player(sim, pid, 0i32, marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 })
-    let tome_h: u64 = xp_tome_hash()
 
     provide { marrow.SimHost(sim) } {
         on_init()
         on_world_load()
-        on_server_tick()
         on_config_reload()
 
-        // Player join sync + net_s2c drain (no crash on empty or valid packet).
         let jev: marrow.EventContext = marrow.event_context_empty()
         jev.player_id = pid
         t_set_event(sim, jev)
@@ -1134,7 +1192,6 @@ test "simhost_lifecycle_ui_two_step_escape_net_and_oversized_custom_data" {
         on_client_tick()
         on_hud_2d()
 
-        // Focus max_xp box, press Escape once -> blurs, stays open.
         if marrow.state_try_claim<StateAnchor>() is .Ready { lease } {
             let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
             sl[0u64].draft.max_xp_focused = true
@@ -1153,26 +1210,13 @@ test "simhost_lifecycle_ui_two_step_escape_net_and_oversized_custom_data" {
             marrow.state_release<StateAnchor>(move lease)
         }
 
-        // Oversized custom_data (ITEM_MAX_TOTAL_TEXT_BYTES + 1) fails closed without touching XP or slot.
-        assert marrow.WorldWrite.set_player_slot(pid, 0u16, t_stack(tome_h, 1i64, 99u32))
-        let huge_s: str = ""
-        let i: u32 = 0u32
-        while i <= marrow.ITEM_MAX_TOTAL_TEXT_BYTES {
-            huge_s.push("x")
-            i += 1u32
+        // World load clears session UI (no ghost screen).
+        on_world_load()
+        if marrow.state_try_claim<StateAnchor>() is .Ready { lease } {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+            assert !sl[0u64].config_open
+            marrow.state_release<StateAnchor>(move lease)
         }
-        let hdet: marrow.SimItemDetails = t_item_details_empty()
-        hdet.details.max_stack = 1u32
-        marrow.sim_item_set_custom_data(mut hdet, huge_s)
-        marrow.sim_set_player_item_details(sim, pid, 0u16, move hdet)
-        t_set_selected_slot(sim, pid, 0u32)
-        t_set_player_xp(sim, pid, 10i32, 0.0f32, 160i32)
-        t_set_event(sim, t_make_use_event(pid, tome_h, true, false, 255u8, 99u32))
-        on_item_action()
-        assert !t_was_cancelled(sim)
-        assert marrow.WorldRead.player_slot_get(pid, 0u16).aux_val == 99u64
-        let (_l, _p, tot): (i32, f32, i32) = marrow.WorldRead.player_xp(pid)
-        assert tot == 160i32
 
         on_shutdown()
     }

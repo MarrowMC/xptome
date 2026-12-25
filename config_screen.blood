@@ -377,9 +377,9 @@ pub fn draw_config_screen(mut draft: ConfigUiDraft) -> ConfigScreenAction needs 
         draft.caret_ticks = 0u32
     }
     if draft.max_xp_focused {
-        let chars: [u32; 16] = [0u32; 16]
+        let chars: [u32; 32] = [0u32; 32]
         let cn: u32 = marrow.Input.typed_chars(mut chars)
-        let n: u64 = if cn.to_u64() < 16u64 { cn.to_u64() } else { 16u64 }
+        let n: u64 = if cn.to_u64() < 32u64 { cn.to_u64() } else { 32u64 }
         let bs: bool = marrow.Input.key_just_pressed(marrow.KEY_BACKSPACE)
         let ent: bool = marrow.Input.key_just_pressed(marrow.KEY_ENTER)
         edit_max_xp_text(mut draft, chars[0u64..n], bs, ent)
@@ -481,7 +481,7 @@ pub fn draw_config_screen(mut draft: ConfigUiDraft) -> ConfigScreenAction needs 
     } else if marrow.Ui.hit_test(lay.row_orbs) {
         let tip: str = tr(
             "config.xptome.retrieve_xp_orbs.tooltip",
-            "Spawn retrieved XP as orbs (useful for Mending). Pending Marrow spawn_xp_orb support.",
+            "Spawn retrieved XP as orbs. Useful for repairing Mending gear.",
         )
         let lines: Vec<str> = wrap_tooltip_text(tip, 40u64)
         kit_vanilla.mc_tooltip_themed_sdk(th, "xpt.cfg.tip", lbl_orbs, lines.view_of())

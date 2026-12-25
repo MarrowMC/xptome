@@ -1,6 +1,6 @@
 namespace xptome
 
-// Marrow SDK v3 lifecycle, interaction, command, network, save, and UI hooks
+// Marrow SDK v3 lifecycle, interaction, tooltip, command, network, and UI hooks
 // for XP Tome.
 //
 // All mutable state lives on the heap inside an 8-byte `std.Box<LiveState>`
@@ -13,20 +13,14 @@ priv const MAX_SYNC_PLAYERS: u64 = 256u64
 priv const MAX_S2C_DRAIN: u32 = 16u32
 priv const PENDING_OPEN_TTL_TICKS: u8 = 20u8
 priv const OPEN_ACK_TTL_TICKS: u8 = 10u8
-priv const CUSTOM_NAME_BUF_BYTES: u64 = 512u64
+priv const COMP_FAST_BUF_BYTES: u64 = 512u64
 
 /// Heap-allocated root state for `xptome`.
 pub struct LiveState {
-    /// Precomputed item, sound, and channel `xxh64` hashes.
+    /// Precomputed item, sound, component, and channel `xxh64` hashes.
     pub hashes: CachedHashes
     /// Active default XP Tome config (server-authoritative; synced to clients via S2C).
     pub cfg: Config
-    /// Blood-range canonical `MCP1` component intern table.
-    pub meta: component.ComponentInternTable
-    /// Whether `meta` has unsaved Blood-range entries.
-    pub meta_dirty: bool
-    /// Whether loaded `meta` entries still need to be pushed to the JVM bridge.
-    pub meta_needs_push: bool
     /// SplitMix64 PRNG state for store-sound pitch jitter.
     pub rng_state: u64
     /// Session-only flag: whether the config screen is open (never persisted).
@@ -54,9 +48,6 @@ pub fn new_state_anchor() -> StateAnchor {
         inner: std.Box.new<LiveState>(LiveState {
             hashes: cached_hashes_new()
             cfg: def
-            meta: component.ComponentInternTable.new_blood_range()
-            meta_dirty: false
-            meta_needs_push: false
             rng_state: 0x5850_544F_4D45_3031u64
             config_open: false
             config_seen_open: false
@@ -77,65 +68,6 @@ priv fn clear_session_ui(mut st: LiveState) {
     st.pending_open_ticks = 0u8
     st.open_ack_ticks = 0u8
     st.draft = config_ui_draft_from(st.cfg)
-}
-
-priv fn push_all_meta(meta: component.ComponentInternTable) -> bool needs { marrow.WorldWrite } {
-    let ids: Vec<u32> = meta.iter_ids_sorted()
-    let all_ok: bool = true
-    let i: u64 = 0u64
-    while i < ids.len() {
-        let id: u32 = ids[i]
-        if id >= component.BLOOD_META_ID_MIN && id <= component.BLOOD_META_ID_MAX {
-            if meta.lookup_by_id(id) is .Some(raw) {
-                if !marrow.WorldWrite.component_intern(id, raw) {
-                    all_ok = false
-                }
-            }
-        }
-        i += 1u64
-    }
-    all_ok
-}
-
-priv fn load_meta_table(mut st: LiveState) -> MetaLoadStatus needs { marrow.Save } {
-    let probe: [u8; 0] = []
-    let total: i64 = marrow.Save.load_blob(SAVE_KEY_META, mut probe)
-    if total == -1i64 {
-        st.meta = component.ComponentInternTable.new_blood_range()
-        st.meta_dirty = false
-        st.meta_needs_push = false
-        return .Absent
-    }
-    if total < SAVE_META_HEADER_BYTES.to_i64() || total > SAVE_META_MAX_BYTES.to_i64() {
-        st.meta = component.ComponentInternTable.new_blood_range()
-        st.meta_dirty = false
-        st.meta_needs_push = false
-        return .Failed
-    }
-    let n: u64 = total.to_u64()
-    let buf: Vec<u8> = Vec.with_capacity<u8>(n)
-    let i: u64 = 0u64
-    while i < n {
-        buf.push(0u8)
-        i += 1u64
-    }
-    let got: i64 = marrow.Save.load_blob(SAVE_KEY_META, mut buf.view_of_mut())
-    if got != total {
-        st.meta = component.ComponentInternTable.new_blood_range()
-        st.meta_dirty = false
-        st.meta_needs_push = false
-        return .Failed
-    }
-    let .Some(table) = decode_meta_blob(buf.view_of()) else {
-        st.meta = component.ComponentInternTable.new_blood_range()
-        st.meta_dirty = false
-        st.meta_needs_push = false
-        return .Failed
-    }
-    let count: u32 = table.len().to_u32()
-    st.meta = move table
-    st.meta_dirty = false
-    .Loaded { count: count }
 }
 
 priv fn broadcast_config_sync(cfg: Config, channel: u64) needs { marrow.WorldRead, marrow.Net } {
@@ -211,6 +143,60 @@ priv fn close_config_screen(mut st: LiveState) needs { marrow.Ui } {
     let _ok: bool = marrow.Ui.close_local_screen()
 }
 
+priv enum CompRead {
+    Absent
+    Ok { pub bytes: Vec<u8> }
+    Err
+}
+
+priv fn read_component_bytes(meta_id: u32, comp_hash: u64) -> CompRead needs { marrow.WorldRead } {
+    if meta_id == META_ID_INVALID {
+        return .Err
+    }
+    if meta_id == component.META_ID_EMPTY {
+        return .Absent
+    }
+    let fast: [u8; 512] = [0u8; 512]
+    let rc: i64 = marrow.WorldRead.component_read(meta_id, comp_hash, mut fast)
+    if rc == marrow.COMPONENT_READ_ERR_NOT_FOUND {
+        return .Absent
+    }
+    if rc < 0i64 || rc.to_u64() > marrow.COMPONENT_MAX_PATCH_BYTES {
+        return .Err
+    }
+    let n: u64 = rc.to_u64()
+    if n <= COMP_FAST_BUF_BYTES {
+        let out: Vec<u8> = Vec.with_capacity<u8>(n)
+        let i: u64 = 0u64
+        while i < n {
+            out.push(fast[i])
+            i += 1u64
+        }
+        return .Ok { bytes: move out }
+    }
+    let buf: Vec<u8> = Vec.filled<u8>(n, 0u8)
+    let rc2: i64 = marrow.WorldRead.component_read(meta_id, comp_hash, mut buf.view_of_mut())
+    if rc2 != rc {
+        return .Err
+    }
+    .Ok { bytes: move buf }
+}
+
+priv fn intern_mcp1_sync(mcp1: [u8]) -> Option<u32> needs { marrow.WorldWrite } {
+    if mcp1.len() == 0u64 || component.is_empty_canonical_patch(mcp1) {
+        return .Some(component.META_ID_EMPTY)
+    }
+    if mcp1.len() > marrow.COMPONENT_MAX_PATCH_BYTES {
+        return .None
+    }
+    let mid: u32 = marrow.WorldWrite.component_merge(component.META_ID_EMPTY, mcp1)
+    if mid == META_ID_INVALID {
+        .None
+    } else {
+        .Some(mid)
+    }
+}
+
 /// One-time mod initialization hook: loads `config/xptome.bcfg` and seeds the sound-pitch PRNG.
 pub fn on_init() needs { marrow.Core, marrow.Save } {
     let .Some(lease) = claim_state() else { return }
@@ -247,53 +233,13 @@ pub fn on_config_reload() needs { marrow.Core, marrow.Save, marrow.WorldRead, ma
     broadcast_config_sync(sl[0u64].cfg, sl[0u64].hashes.sync_channel)
 }
 
-/// World load hook: clears transient UI state (preventing ghost screens), reloads config,
-/// and restores persisted Blood-range `MCP1` entries.
-pub fn on_world_load() needs { marrow.Core, marrow.Save, marrow.WorldWrite } {
+/// World load hook: reloads `config/xptome.bcfg` and clears transient UI state (no ghost screens).
+pub fn on_world_load() needs { marrow.Core, marrow.Save } {
     let .Some(lease) = claim_state() else { return }
     defer marrow.state_release<StateAnchor>(move lease)
     let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
     sl[0u64].cfg = config_load()
-    // Always clear session UI on .Loaded, .Absent, and .Failed.
     clear_session_ui(mut sl[0u64])
-    match load_meta_table(mut sl[0u64]) {
-        .Loaded { count } => {
-            if count > 0u32 {
-                sl[0u64].meta_needs_push = !push_all_meta(sl[0u64].meta)
-            }
-        },
-        .Absent => {},
-        .Failed => {
-            marrow.Core.log(.Warn, "xptome: rejected corrupt XPTM0001 save blob; starting fresh")
-        },
-    }
-}
-
-/// World save hook: persists the checksummed `XPTM0001` Blood-range `MCP1` table.
-pub fn on_world_save() needs { marrow.Core, marrow.Save } {
-    let .Ready { lease } = marrow.state_try_claim<StateAnchor>() else { return }
-    defer marrow.state_release<StateAnchor>(move lease)
-    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
-    let blob: Vec<u8> = encode_meta_blob(sl[0u64].meta)
-    if marrow.Save.save_blob(SAVE_KEY_META, blob.view_of()) {
-        sl[0u64].meta_dirty = false
-    }
-}
-
-/// Server tick hook: retries deferred `component_intern` pushes after world load and marks
-/// dirty `MCP1` tables for atomic `.msav` flush.
-pub fn on_server_tick() needs { marrow.Core, marrow.WorldWrite, marrow.Save } {
-    let .Ready { lease } = marrow.state_try_claim<StateAnchor>() else { return }
-    defer marrow.state_release<StateAnchor>(move lease)
-    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
-    if sl[0u64].meta_needs_push {
-        if push_all_meta(sl[0u64].meta) {
-            sl[0u64].meta_needs_push = false
-        }
-    }
-    if sl[0u64].meta_dirty {
-        marrow.Save.mark_dirty()
-    }
 }
 
 /// Player join hook: syncs server-authoritative default config to the joining client.
@@ -333,6 +279,71 @@ pub fn on_net_s2c() needs { marrow.Core, marrow.Net } {
     }
 }
 
+/// Client-side dynamic item tooltip hook (`HOOK_ITEM_TOOLTIP`) for `xpbook:xp_tome`
+/// and deprecated `xpbook:xp_book`. Inserts localized lines immediately after the
+/// item title (matching `Item.appendHoverText`) and honors `minecraft:tooltip_display`.
+pub fn on_item_tooltip() needs { marrow.Core, marrow.Ui, marrow.WorldRead, marrow.Assets } {
+    let .Some(ctx) = marrow.Ui.tooltip_context() else { return }
+    if ctx.kind != marrow.TOOLTIP_KIND_LINES {
+        return
+    }
+    let tome_h: u64 = xp_tome_hash()
+    let book_h: u64 = xp_book_hash()
+    if ctx.item_hash != tome_h && ctx.item_hash != book_h {
+        return
+    }
+    let hide_flag: bool = (ctx.flags & marrow.TOOLTIP_FLAG_HIDE_TOOLTIP) != 0u32
+    let is_creative: bool = (ctx.flags & marrow.TOOLTIP_FLAG_CREATIVE) != 0u32
+    if hide_flag && !is_creative {
+        return
+    }
+    let (cfg, hashes): (Config, CachedHashes) = match marrow.state_try_claim<StateAnchor>() {
+        .Ready { lease } => {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+            let c: Config = sl[0u64].cfg
+            let h: CachedHashes = sl[0u64].hashes
+            marrow.state_release<StateAnchor>(move lease)
+            (c, h)
+        },
+        _ => (config_default(), cached_hashes_new()),
+    }
+
+    let empty: [u8; 0] = []
+    let vis: TooltipVisibility = match read_component_bytes(ctx.meta_id, hashes.comp_tooltip_display) {
+        .Ok { bytes } => decode_tooltip_visibility_nbt(bytes.view_of(), hide_flag, is_creative),
+        _ => decode_tooltip_visibility_nbt(empty, hide_flag, is_creative),
+    }
+    if vis.hide_all {
+        return
+    }
+
+    let lines: Vec<TooltipLine> = if ctx.item_hash == tome_h {
+        let data: TomeData = match read_component_bytes(ctx.meta_id, hashes.comp_custom_data) {
+            .Ok { bytes } => decode_tome_from_custom_data_nbt(bytes.view_of()) ?? tome_data_empty(),
+            _ => tome_data_empty(),
+        }
+        let eff: EffectiveTome = resolve_tome(data, cfg)
+        build_tome_tooltip_lines(eff, vis)
+    } else {
+        let dmg: u32 = if ctx.meta_id == component.META_ID_EMPTY || ctx.meta_id == META_ID_INVALID {
+            0u32
+        } else {
+            match marrow.WorldRead.item_details_for(book_h, ctx.meta_id) {
+                .Some(det) => det.damage,
+                .None => 0u32,
+            }
+        }
+        build_old_book_tooltip_lines(dmg, vis)
+    }
+
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let rgba: u32 = tooltip_color_rgba(lines[i].color)
+        let _ok: bool = marrow.Ui.tooltip_add_line(lines[i].text, rgba, marrow.TOOLTIP_STYLE_AFTER_TITLE)
+        i += 1u64
+    }
+}
+
 /// Client command hook: intercepts `/xptome config` to open the native config screen.
 pub fn on_client_command() needs { marrow.Core, marrow.Ui } {
     let ev: marrow.CommandEvent = marrow.current_command_event()
@@ -345,14 +356,14 @@ pub fn on_client_command() needs { marrow.Core, marrow.Ui } {
         defer marrow.state_release<StateAnchor>(move lease)
         let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
         if !try_open_config_screen(mut sl[0u64]) {
-            // `ChatScreen` closes right after submitting; open on the next free client tick.
             sl[0u64].pending_open_ticks = PENDING_OPEN_TTL_TICKS
         }
     }
 }
 
-/// Server command hook: evaluates `/xptome` subcommands with `perm_level >= 2` on writes.
-pub fn on_command_exec() needs { marrow.Core, marrow.Save, marrow.WorldRead, marrow.Net } {
+/// Server command hook: evaluates `/xptome` subcommands with `perm_level >= 2` on writes
+/// and sends the reply directly to the calling player (plus `Core.log`).
+pub fn on_command_exec() needs { marrow.Core, marrow.Save, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
     let ev: marrow.CommandEvent = marrow.current_command_event()
     if !starts_with_xptome_command(ev.text) {
         return
@@ -381,6 +392,9 @@ pub fn on_command_exec() needs { marrow.Core, marrow.Save, marrow.WorldRead, mar
     if !res.message.is_empty() {
         let lvl: marrow.LogLevel = if res.denied { marrow.LogLevel.Warn } else { marrow.LogLevel.Info }
         marrow.Core.log(lvl, res.message)
+        if ev.sender_id != 0u32 {
+            let _sent: bool = marrow.WorldWrite.send_player_message(ev.sender_id, marrow.MSG_KIND_SYSTEM, res.message)
+        }
     }
 }
 
@@ -450,130 +464,19 @@ pub fn on_hud_2d() needs { marrow.Core, marrow.Ui, marrow.Input, marrow.Assets, 
     }
 }
 
-priv struct ReadTomeResult {
-    pub data: TomeData
-    pub base_mcp1: Vec<u8>
-    pub fallback_snbt: str
-    pub fallback_name: str
-}
-
-priv fn read_player_custom_data_snbt(player_id: u32, slot: u16) -> Option<str> needs { marrow.WorldRead } {
-    let empty: [u8; 0] = []
-    let total: u32 = marrow.WorldRead.player_item_text(player_id, slot, marrow.ITEM_TEXT_CUSTOM_DATA, 0u32, mut empty)
-    if total == 0u32 {
-        return .Some("")
-    }
-    // `ITEM_MAX_TOTAL_TEXT_BYTES + 1` signals `CUSTOM_DATA_TOO_LARGE`; fail closed so we never wipe data.
-    if total > marrow.ITEM_MAX_TOTAL_TEXT_BYTES || total.to_u64() > TOME_SNBT_MAX_BYTES {
-        return .None
-    }
-    let n: u64 = total.to_u64()
-    let buf: Vec<u8> = Vec.with_capacity<u8>(n)
-    let i: u64 = 0u64
-    while i < n {
-        buf.push(0u8)
-        i += 1u64
-    }
-    let got: u32 = marrow.WorldRead.player_item_text(player_id, slot, marrow.ITEM_TEXT_CUSTOM_DATA, 0u32, mut buf.view_of_mut())
-    if got != total {
-        return .None
-    }
-    try {
-        .Some(std.text.from_utf8_slice(buf.view_of())?)
-    } catch {
-        std.Malformed { .. } => .None,
-    }
-}
-
-priv fn read_player_custom_name(player_id: u32, slot: u16) -> str needs { marrow.WorldRead } {
-    let buf: [u8; 512] = [0u8; 512]
-    let total: u32 = marrow.WorldRead.player_item_text(player_id, slot, marrow.ITEM_TEXT_CUSTOM_NAME, 0u32, mut buf)
-    if total == 0u32 || total.to_u64() > CUSTOM_NAME_BUF_BYTES {
-        return ""
-    }
-    let n: u64 = total.to_u64()
-    try {
-        std.text.from_utf8_slice(buf[0u64..n])?
-    } catch {
-        std.Malformed { .. } => "",
-    }
-}
-
-priv fn read_held_tome(
-    meta: component.ComponentInternTable,
-    player_id: u32,
-    slot: u16,
-    meta_id: u32,
-) -> Option<ReadTomeResult> needs { marrow.WorldRead } {
+priv fn read_full_mcp1(meta_id: u32) -> Option<Vec<u8>> needs { marrow.WorldRead } {
     if meta_id == META_ID_INVALID {
         return .None
     }
     if meta_id == component.META_ID_EMPTY {
-        return .Some(ReadTomeResult {
-            data: tome_data_empty()
-            base_mcp1: Vec.new<u8>()
-            fallback_snbt: ""
-            fallback_name: ""
-        })
+        return .Some(Vec.new<u8>())
     }
-    if meta.lookup_owned(meta_id) is .Some((_h, raw)) {
-        let .Some(data) = decode_tome_from_mcp1(raw.view_of()) else {
-            return .None
-        }
-        return .Some(ReadTomeResult {
-            data: data
-            base_mcp1: move raw
-            fallback_snbt: ""
-            fallback_name: ""
-        })
+    match read_component_bytes(meta_id, 0u64) {
+        .Ok { bytes } => .Some(move bytes),
+        // Non-zero `meta_id` that cannot be read must fail closed so sibling components are never wiped.
+        .Absent => .None,
+        .Err => .None,
     }
-    // JVM-originated `meta_id` (e.g. `/give`, rename, or reload before intern push):
-    // read `minecraft:custom_data` SNBT from the `MID1` mirror.
-    // Note: full lossless sibling-component preservation awaits `GAP-XPT-02` (Pillar B).
-    let .Some(snbt) = read_player_custom_data_snbt(player_id, slot) else {
-        return .None
-    }
-    let .Some(data) = decode_tome_from_snbt(snbt) else {
-        return .None
-    }
-    let cname: str = read_player_custom_name(player_id, slot)
-    .Some(ReadTomeResult {
-        data: data
-        base_mcp1: Vec.new<u8>()
-        fallback_snbt: move snbt
-        fallback_name: move cname
-    })
-}
-
-priv fn intern_and_push_mcp1(
-    mut st: LiveState,
-    mcp1: [u8],
-) -> Option<u32> needs { marrow.WorldWrite } {
-    if mcp1.len() == 0u64 || component.is_empty_canonical_patch(mcp1) {
-        return .Some(component.META_ID_EMPTY)
-    }
-    if mcp1.len() > marrow.CMD_COMPONENT_INTERN_MAX_BYTES {
-        return .None
-    }
-    let existing: Option<u32> = st.meta.lookup_id_by_bytes(mcp1)
-    let mid: u32 = match existing {
-        .Some(id) => id,
-        .None => {
-            let .Some(id) = st.meta.intern_canonical(mcp1) else {
-                return .None
-            }
-            st.meta_dirty = true
-            id
-        },
-    }
-    if mid == META_ID_INVALID {
-        return .None
-    }
-    // Always ensure the JVM bridge has this `meta_id` before `CMD_SET_PLAYER_SLOT` runs.
-    if !marrow.WorldWrite.component_intern(mid, mcp1) {
-        return .None
-    }
-    .Some(mid)
 }
 
 priv fn make_item_stack(item_hash: u64, meta_id: u32) -> marrow.StackHandle {
@@ -609,34 +512,34 @@ priv fn player_can_use_item(player_id: u32) -> bool needs { marrow.WorldRead } {
 }
 
 priv fn handle_old_book_use(
-    mut st: LiveState,
+    st: LiveState,
     ev: marrow.EventContext,
     slot: u16,
     stack: marrow.StackHandle,
-) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
     if stack.amount != 1i64 {
+        return
+    }
+    let stack_mid: u32 = (stack.aux_val & 0xFFFF_FFFFu64).to_u32()
+    let .Some(base_mcp1) = read_full_mcp1(stack_mid) else {
+        marrow.Core.log(.Warn, "xptome: skipped legacy xp_book conversion on unreadable MCP1 patch")
         return
     }
     let dmg: u32 = match marrow.WorldRead.player_item_details(ev.player_id, slot) {
         .Some(det) => det.damage,
         .None => 0u32,
     }
-    let stored: i32 = old_book_stored_xp(dmg)
     let data: TomeData = tome_data_empty()
-    data.stored_xp = stored
-    let empty: [u8; 0] = []
-    let .Some(mcp1) = write_tome_to_mcp1(empty, data, "", "") else {
+    data.stored_xp = old_book_stored_xp(dmg)
+    let .Some(mcp1) = write_tome_to_mcp1(base_mcp1.view_of(), data, st.cfg.max_xp, true) else {
         return
     }
-    let .Some(new_mid) = intern_and_push_mcp1(mut st, mcp1.view_of()) else {
+    let .Some(new_mid) = intern_mcp1_sync(mcp1.view_of()) else {
         return
     }
     let next_stack: marrow.StackHandle = make_item_stack(st.hashes.item_xp_tome, new_mid)
     if !marrow.WorldWrite.set_player_slot(ev.player_id, slot, next_stack) {
         return
-    }
-    if st.meta_dirty {
-        marrow.Save.mark_dirty()
     }
     let pos: marrow.Vec3d = block_pos_center(marrow.WorldRead.player_pos(ev.player_id))
     marrow.WorldWrite.play_sound(
@@ -656,29 +559,33 @@ priv fn handle_tome_use(
     ev: marrow.EventContext,
     slot: u16,
     stack: marrow.StackHandle,
-) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
     if stack.amount != 1i64 {
         return
     }
     let stack_mid: u32 = (stack.aux_val & 0xFFFF_FFFFu64).to_u32()
-    let .Some(cur) = read_held_tome(st.meta, ev.player_id, slot, stack_mid) else {
-        marrow.Core.log(.Warn, "xptome: skipped use on unreadable or oversized item custom_data")
+    let .Some(base_mcp1) = read_full_mcp1(stack_mid) else {
+        marrow.Core.log(.Warn, "xptome: skipped use on unreadable or oversized MCP1 patch")
         return
     }
-    let eff: EffectiveTome = resolve_tome(cur.data, st.cfg)
-    let (p_lvl, p_prog, _p_total_drifting): (i32, f32, i32) = marrow.WorldRead.player_xp(ev.player_id)
+    let .Some(cur_data) = decode_tome_from_mcp1(base_mcp1.view_of()) else {
+        marrow.Core.log(.Warn, "xptome: skipped use on invalid xpbook custom_data")
+        return
+    }
+    let eff: EffectiveTome = resolve_tome(cur_data, st.cfg)
+    let (p_lvl, p_prog, _p_total): (i32, f32, i32) = marrow.WorldRead.player_xp(ev.player_id)
     let sneaking: bool = (ev.flags & EV_SNEAKING) != 0u32
     let action: TomeAction = plan_tome_use(eff, stack.amount, sneaking, p_lvl, p_prog)
 
     match action {
         .Pass => {},
         .Store { amount, new_stored, new_player_xp: _ } => {
-            let next_data: TomeData = cur.data
+            let next_data: TomeData = cur_data
             next_data.stored_xp = new_stored
-            let .Some(mcp1) = write_tome_to_mcp1(cur.base_mcp1.view_of(), next_data, cur.fallback_snbt, cur.fallback_name) else {
+            let .Some(mcp1) = write_tome_to_mcp1(base_mcp1.view_of(), next_data, st.cfg.max_xp, false) else {
                 return
             }
-            let .Some(new_mid) = intern_and_push_mcp1(mut st, mcp1.view_of()) else {
+            let .Some(new_mid) = intern_mcp1_sync(mcp1.view_of()) else {
                 return
             }
             let next_stack: marrow.StackHandle = make_item_stack(st.hashes.item_xp_tome, new_mid)
@@ -691,9 +598,6 @@ priv fn handle_tome_use(
                 let _rb: bool = marrow.WorldWrite.set_player_slot(ev.player_id, slot, stack)
                 marrow.Core.log(.Warn, "xptome: player_add_xp rejected on store; rolled back tome slot")
                 return
-            }
-            if st.meta_dirty {
-                marrow.Save.mark_dirty()
             }
             let r1: f32 = next_rand_f32(mut st.rng_state)
             let r2: f32 = next_rand_f32(mut st.rng_state)
@@ -712,12 +616,12 @@ priv fn handle_tome_use(
         },
         .RetrieveDirect { removed, given, new_stored, new_player_xp: _, new_player_level } => {
             if removed > 0i32 {
-                let next_data: TomeData = cur.data
+                let next_data: TomeData = cur_data
                 next_data.stored_xp = new_stored
-                let .Some(mcp1) = write_tome_to_mcp1(cur.base_mcp1.view_of(), next_data, cur.fallback_snbt, cur.fallback_name) else {
+                let .Some(mcp1) = write_tome_to_mcp1(base_mcp1.view_of(), next_data, st.cfg.max_xp, false) else {
                     return
                 }
-                let .Some(new_mid) = intern_and_push_mcp1(mut st, mcp1.view_of()) else {
+                let .Some(new_mid) = intern_mcp1_sync(mcp1.view_of()) else {
                     return
                 }
                 let next_stack: marrow.StackHandle = make_item_stack(st.hashes.item_xp_tome, new_mid)
@@ -731,9 +635,6 @@ priv fn handle_tome_use(
                         marrow.Core.log(.Warn, "xptome: player_add_xp rejected on retrieve; rolled back tome slot")
                         return
                     }
-                }
-                if st.meta_dirty {
-                    marrow.Save.mark_dirty()
                 }
             }
             let vol: f32 = retrieve_sound_volume(new_player_level)
@@ -751,22 +652,54 @@ priv fn handle_tome_use(
             }
             marrow.Core.cancel_event()
         },
-        .RetrieveOrbs { removed: _, given: _, new_stored: _ } => {
-            // Fail closed without draining the tome or faking direct XP until
-            // `WorldWrite.spawn_xp_orb` lands (`GAP-XPT-04` / `GAP-RCH-06` part 2).
-            marrow.Core.log(.Warn, "xptome: retrieve_xp_orbs is enabled, but Marrow lacks WorldWrite.spawn_xp_orb (GAP-XPT-04); XP kept in tome")
+        .RetrieveOrbs { removed, given, new_stored } => {
+            if removed > 0i32 {
+                let ppos: marrow.Vec3d = marrow.WorldRead.player_pos(ev.player_id)
+                if given > 0i32 && (!std.f64.is_finite(ppos.x) || !std.f64.is_finite(ppos.y) || !std.f64.is_finite(ppos.z)) {
+                    return
+                }
+                let next_data: TomeData = cur_data
+                next_data.stored_xp = new_stored
+                let .Some(mcp1) = write_tome_to_mcp1(base_mcp1.view_of(), next_data, st.cfg.max_xp, false) else {
+                    return
+                }
+                let .Some(new_mid) = intern_mcp1_sync(mcp1.view_of()) else {
+                    return
+                }
+                let next_stack: marrow.StackHandle = make_item_stack(st.hashes.item_xp_tome, new_mid)
+                if !marrow.WorldWrite.set_player_slot(ev.player_id, slot, next_stack) {
+                    return
+                }
+                if given > 0i32 {
+                    if !marrow.WorldWrite.spawn_xp_orb(ev.dim, ppos, given) {
+                        let _rb: bool = marrow.WorldWrite.set_player_slot(ev.player_id, slot, stack)
+                        marrow.Core.log(.Warn, "xptome: spawn_xp_orb rejected; rolled back tome slot")
+                        return
+                    }
+                }
+            }
+            // Picking up XP orbs already plays a sound, so upstream skips `PLAYER_LEVELUP`.
+            marrow.Core.cancel_event()
         },
     }
 }
 
 /// Server-side item interaction hook for `xpbook:xp_tome` and legacy `xpbook:xp_book`.
 ///
-/// Matches upstream by handling only `Item.use` (`ev.face > 5`, i.e. `255`), not `Item.useOn`,
-/// so right-clicking interactive blocks (chests, chiseled bookshelves) works normally while
-/// right-clicking air or non-interactive blocks falls through to `Item.use`.
-pub fn on_item_action() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+/// Matches upstream by handling only `Item.use` (`ev.face > 5`, i.e. `255`) with no
+/// entity-interact, continuous-use, `useFirst`, or slot-stacking sub-event flags, so
+/// interactive blocks (chests, chiseled bookshelves, anvils) and inventory clicks behave
+/// normally while right-clicking air or non-interactive blocks falls through to `Item.use`.
+pub fn on_item_action() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
     let ev: marrow.EventContext = marrow.Core.event_context()
-    if ev.player_id == 0u32 || (ev.flags & marrow.EV_FLAG_ENTITY_INTERACT) != 0u32 {
+    let ignored_flags: u32 = marrow.EV_FLAG_ENTITY_INTERACT
+        | marrow.EV_FLAG_ITEM_FINISH_USE
+        | marrow.EV_FLAG_ITEM_USE_TICK
+        | marrow.EV_FLAG_ITEM_RELEASE_USE
+        | marrow.EV_FLAG_USE_FIRST
+        | marrow.EV_FLAG_ITEM_STACK_ON_ME
+        | marrow.EV_FLAG_ITEM_STACK_ON_OTHER
+    if ev.player_id == 0u32 || (ev.flags & ignored_flags) != 0u32 {
         return
     }
     // `MarrowItem.use` passes `face = -1` -> `ev.face = 255`; `useOn` passes `0..=5`.
@@ -794,6 +727,6 @@ pub fn on_item_action() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
     if ev.item_hash == tome_h {
         handle_tome_use(mut sl[0u64], ev, slot, stack)
     } else {
-        handle_old_book_use(mut sl[0u64], ev, slot, stack)
+        handle_old_book_use(sl[0u64], ev, slot, stack)
     }
 }
