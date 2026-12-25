@@ -2,6 +2,23 @@
 
 All notable changes to this unofficial Marrow port of XP Tome are recorded here.
 
+## 2026-12-26 v0.0.3
+
+### Highlights
+
+- **Mod Menu Integration and Configure Button**: XP Tome now displays its icon, description, credits, links, and `xpbook` namespace in Mod Menu, and opens its native config screen directly from Mod Menu's Configure button on both the title screen and pause menu. ([#3](https://github.com/MarrowMC/xptome/pull/3))
+- **Brigadier `/xptome` Command Suggestions**: Typing `/xptome` in chat now registers and autocompletes `config`, `status`, `help`, `get`, `set`, `reload`, and `reset` along with all five config keys and typed value arguments. ([#3](https://github.com/MarrowMC/xptome/pull/3))
+
+### Visuals, UI & Config
+
+#### Improvements
+
+- Added `MCAT` metadata to `marrow.blood` (`description`, `icon: "assets/xpbook/icon.png"`, `homepage`, `issues`, `authors`, `contributors`, `links`, `namespaces: ["xpbook"]`, `has_config_screen: true`, and `update_checker: true`) while keeping `include_c_tags: true`. ([#3](https://github.com/MarrowMC/xptome/pull/3))
+- Subscribed `.ScreenLifecycle` (`on_screen_lifecycle`) to handle `SCREEN_EVENT_OPEN_CONFIG` via `Ui.open_local_screen_ex` (`SCREEN_FLAG_ALLOW_OVER_MENU | SCREEN_FLAG_MENU_BG`, plus `SCREEN_FLAG_PAUSE` when `SCREEN_EV_IN_WORLD` is set) and clean up session UI state on `SCREEN_EVENT_CLOSE`, guarding `on_client_tick` and `on_hud_2d` with `Ui.is_screen_suspended()`. ([#3](https://github.com/MarrowMC/xptome/pull/3))
+- Declared the `/xptome` `commands:` tree in `marrow.blood` with `perm_level: 2` on `set`, `reload`, and `reset`. ([#3](https://github.com/MarrowMC/xptome/pull/3))
+
+**Full Changelog**: https://github.com/MarrowMC/xptome/compare/v0.0.2...v0.0.3
+
 ## 2026-12-26 v0.0.2
 
 ### Highlights

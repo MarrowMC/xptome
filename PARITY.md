@@ -87,7 +87,7 @@ None in upstream (`0`).
 
 | # | Command | Spec | Status | Notes |
 | --- | --- | --- | --- | --- |
-| 9.1 | `/xptome [status\|config\|get\|set\|reset\|reload\|help]` | Read: any player (`perm 0+`). Mutate (`set`/`reset`/`reload`): `perm_level >= 2`. `<= 256` B cap. | `done` | Replies directly to the caller via `WorldWrite.send_player_message` (`MSG_KIND_SYSTEM`) and `Core.log`. Optional Brigadier tab-completion and Mod Menu `OPEN_CONFIG` integration are planned for a future `v0.0.2` polish pass. |
+| 9.1 | `/xptome [status\|config\|get\|set\|reset\|reload\|help]` | Read: any player (`perm 0+`). Mutate (`set`/`reset`/`reload`): `perm_level >= 2`. `<= 256` B cap. | `done` | Replies directly to the caller via `WorldWrite.send_player_message` (`MSG_KIND_SYSTEM`) and `Core.log`. Brigadier tab-completion (`commands:`) and Mod Menu `OPEN_CONFIG` (`on_screen_lifecycle`) are wired in `v0.0.3`. |
 
 ## 10. Config
 

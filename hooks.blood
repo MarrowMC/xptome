@@ -123,11 +123,21 @@ priv fn commit_draft_config(mut st: LiveState) needs { marrow.Save, marrow.Ui } 
     }
 }
 
-priv fn try_open_config_screen(mut st: LiveState) -> bool needs { marrow.Ui } {
-    if marrow.Ui.gui_screen_open() {
-        return false
+priv fn try_open_config_screen(mut st: LiveState, over_menu: bool, in_world: bool) -> bool needs { marrow.Ui } {
+    let opened: bool = if over_menu {
+        let flags: u32 = if in_world {
+            marrow.SCREEN_FLAG_ALLOW_OVER_MENU | marrow.SCREEN_FLAG_MENU_BG | marrow.SCREEN_FLAG_PAUSE
+        } else {
+            marrow.SCREEN_FLAG_ALLOW_OVER_MENU | marrow.SCREEN_FLAG_MENU_BG
+        }
+        marrow.Ui.open_local_screen_ex(CONFIG_SCREEN_ID, flags)
+    } else {
+        if marrow.Ui.gui_screen_open() {
+            return false
+        }
+        marrow.Ui.open_local_screen(CONFIG_SCREEN_ID)
     }
-    if marrow.Ui.open_local_screen(CONFIG_SCREEN_ID) {
+    if opened {
         st.draft = config_ui_draft_from(st.cfg)
         st.config_open = true
         st.config_seen_open = marrow.Ui.gui_screen_open() && marrow.Ui.gui_screen_id() == CONFIG_SCREEN_ID.to_u32()
@@ -355,7 +365,7 @@ pub fn on_client_command() needs { marrow.Core, marrow.Ui } {
         let .Some(lease) = claim_state() else { return }
         defer marrow.state_release<StateAnchor>(move lease)
         let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
-        if !try_open_config_screen(mut sl[0u64]) {
+        if !try_open_config_screen(mut sl[0u64], false, true) {
             sl[0u64].pending_open_ticks = PENDING_OPEN_TTL_TICKS
         }
     }
@@ -405,11 +415,11 @@ pub fn on_client_tick() needs { marrow.Core, marrow.Ui } {
     let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
 
     if sl[0u64].pending_open_ticks > 0u8 {
-        if !try_open_config_screen(mut sl[0u64]) {
+        if !try_open_config_screen(mut sl[0u64], false, true) {
             sl[0u64].pending_open_ticks -= 1u8
         }
     }
-    if !sl[0u64].config_open {
+    if !sl[0u64].config_open || marrow.Ui.is_screen_suspended() {
         return
     }
     sl[0u64].draft.caret_ticks = (sl[0u64].draft.caret_ticks + 1u32) % 1000u32
@@ -426,10 +436,46 @@ pub fn on_client_tick() needs { marrow.Core, marrow.Ui } {
     }
 }
 
+/// Client screen lifecycle hook: opens the config screen when requested by Mod Menu
+/// (`SCREEN_EVENT_OPEN_CONFIG`) over the title screen or pause menu, and clears
+/// session-only UI state when the screen closes (`SCREEN_EVENT_CLOSE`).
+pub fn on_screen_lifecycle() needs { marrow.Core, marrow.Ui, marrow.Save } {
+    let .Some(ev) = marrow.Ui.screen_event() else { return }
+    if ev.kind == marrow.SCREEN_EVENT_OPEN_CONFIG {
+        let target: str = marrow.Core.command_text()
+        let self_hash: u64 = marrow.channel_hash(MOD_ID)
+        let is_self: bool = (target.is_empty() && ev.target_mod_hash == 0u64)
+            || target == MOD_ID
+            || ev.target_mod_hash == self_hash
+        if !is_self {
+            return
+        }
+        let .Some(lease) = claim_state() else { return }
+        defer marrow.state_release<StateAnchor>(move lease)
+        let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+        let in_world: bool = (ev.flags & marrow.SCREEN_EV_IN_WORLD) != 0u32
+        if !in_world {
+            sl[0u64].cfg = config_load()
+        }
+        let _ok: bool = try_open_config_screen(mut sl[0u64], true, in_world)
+        return
+    }
+    if ev.kind == marrow.SCREEN_EVENT_CLOSE {
+        let .Ready { lease } = marrow.state_try_claim<StateAnchor>() else { return }
+        defer marrow.state_release<StateAnchor>(move lease)
+        let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+        if sl[0u64].config_open && sl[0u64].config_seen_open && !marrow.Ui.is_screen_suspended() {
+            if !marrow.Ui.gui_screen_open() || marrow.Ui.gui_screen_id() != CONFIG_SCREEN_ID.to_u32() {
+                clear_session_ui(mut sl[0u64])
+            }
+        }
+    }
+}
+
 /// 2D HUD/screen hook: renders the config screen strictly while `CONFIG_SCREEN_ID` is active.
 /// Implements two-step `Escape` (first blurs the focused `max_xp` box; second closes the screen).
 pub fn on_hud_2d() needs { marrow.Core, marrow.Ui, marrow.Input, marrow.Assets, marrow.Save } {
-    if !marrow.Ui.gui_screen_open() || marrow.Ui.gui_screen_id() != CONFIG_SCREEN_ID.to_u32() {
+    if marrow.Ui.is_screen_suspended() || !marrow.Ui.gui_screen_open() || marrow.Ui.gui_screen_id() != CONFIG_SCREEN_ID.to_u32() {
         return
     }
     let .Ready { lease } = marrow.state_try_claim<StateAnchor>() else { return }
