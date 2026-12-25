@@ -2,6 +2,21 @@
 
 All notable changes to this unofficial Marrow port of XP Tome are recorded here.
 
+## 2026-12-26 v0.0.2
+
+### Highlights
+
+- **Standalone Recipe Tag Bundling**: XP Tome now declares `include_c_tags: true` in `marrow.blood`, so standalone builds and registry `.clot` packs always bundle `#c:ender_pearls` for the crafting recipe and unlock advancement without extra CLI flags. ([#2](https://github.com/MarrowMC/xptome/pull/2))
+
+### Gameplay & Content
+
+#### Bug fixes
+
+- Added `include_c_tags: true` to `marrow.blood` so `marrow fuse` automatically includes Marrow's 320 built-in conventional `c:*` tags (including `#c:ender_pearls` used by `data/xpbook/recipe/xp_tome.json` and `data/xpbook/advancement/recipes/misc/xp_tome.json`) without passing `--include-c-tags`. ([#2](https://github.com/MarrowMC/xptome/pull/2))
+- Bumped the manifest version to `0.0.2` and minimum SDK constraint to `^0.3.8` for Marrow `v0.3.8+` / `v0.3.9` compatibility. ([#2](https://github.com/MarrowMC/xptome/pull/2))
+
+**Full Changelog**: https://github.com/MarrowMC/xptome/compare/v0.0.1...v0.0.2
+
 ## 2026-12-25 v0.0.1
 
 ### Highlights
