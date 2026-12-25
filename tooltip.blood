@@ -3,8 +3,8 @@ namespace xptome
 // Localization lookup and dynamic tooltip builders matching upstream
 // `XPTomeItem.appendHoverText` and `OldXPTomeItem.appendHoverText` (v2.5.2).
 //
-// Ready to wire directly into `HOOK_ITEM_TOOLTIP` once Pillar B (`GAP-XPT-01`)
-// lands; intentionally never bakes static `minecraft:lore` onto item stacks.
+// Driven live by `on_item_tooltip` (`HOOK_ITEM_TOOLTIP`); intentionally never
+// bakes static `minecraft:lore` onto item stacks.
 
 priv const I18N_BUF_BYTES: u64 = 512u64
 

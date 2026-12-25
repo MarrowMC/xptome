@@ -1,7 +1,7 @@
 namespace xptome
 
-// Canonical identifiers, constants, and `MCNT` content registration for the
-// unofficial Marrow port of XP Tome (`bl4ckscor3/XP-Tome` v2.5.2).
+// Canonical identifiers, constants, and `MCNT` + `MITD` content registration
+// for the unofficial Marrow port of XP Tome (`bl4ckscor3/XP-Tome` v2.5.2).
 //
 // The Marrow mod ID and Blood package name are `xptome`, while the Minecraft
 // resource namespace stays `xpbook` to match upstream IDs, recipes, tags,
@@ -28,11 +28,17 @@ pub const ID_XP_BOOK: str = "xpbook:xp_book"
 /// Vanilla creative tab namespace.
 pub const VANILLA_NS: str = "minecraft"
 
-/// Primary vanilla creative tab receiving `xpbook:xp_tome` (upstream also inserts into `ingredients`; see `GAP-XPT-06`).
+/// First vanilla creative tab receiving `xpbook:xp_tome` (after `minecraft:enchanting_table`).
 pub const TAB_FUNCTIONAL_BLOCKS: str = "functional_blocks"
 
-/// Secondary vanilla creative tab in upstream `XPTome.ingredientsCreativeTabEntry` (pending `GAP-XPT-06`).
+/// Anchor item for `xpbook:xp_tome` inside `minecraft:functional_blocks`.
+pub const ANCHOR_ENCHANTING_TABLE: str = "minecraft:enchanting_table"
+
+/// Second vanilla creative tab receiving `xpbook:xp_tome` (after `minecraft:book`).
 pub const TAB_INGREDIENTS: str = "ingredients"
+
+/// Anchor item for `xpbook:xp_tome` inside `minecraft:ingredients`.
+pub const ANCHOR_BOOK: str = "minecraft:book"
 
 /// Default maximum XP capacity (`1395` points, equal to 30 full levels from 0).
 pub const DEFAULT_MAX_XP: i32 = 1395i32
@@ -76,7 +82,7 @@ pub const KEY_STORE_PREV: str = "xpbook:store_until_previous_level"
 /// Legacy pre-1.20.5 NBT tag key migrated by upstream `ItemStackComponentizationFixMixin`.
 pub const KEY_LEGACY_XP: str = "xp"
 
-/// Vanilla `MCP1` component key controlling conditional enchantment glint (`stored_xp > 0`).
+/// Vanilla `MCP1` component key for explicit enchantment glint override (preserved as a sibling).
 pub const KEY_GLINT_OVERRIDE: str = "minecraft:enchantment_glint_override"
 
 /// Sound event played when storing XP into a tome.
@@ -91,7 +97,7 @@ pub const SOUND_CHICKEN_EGG: str = "minecraft:entity.chicken.egg"
 /// S2C network channel name for syncing server default config values to clients.
 pub const NET_CHANNEL_CONFIG_SYNC: str = "xptome:config_sync"
 
-/// Precomputed `xxh64` hashes used on interaction and networking paths.
+/// Precomputed `xxh64` hashes used on interaction, tooltip, and networking paths.
 @derive(Copy, Eq)
 pub struct CachedHashes {
     /// `xxh64("xpbook:xp_tome", 0)`.
@@ -106,6 +112,10 @@ pub struct CachedHashes {
     pub sound_chicken_egg: u64
     /// `xxh64("xptome:config_sync", 0)`.
     pub sync_channel: u64
+    /// `xxh64("minecraft:custom_data", 0)`.
+    pub comp_custom_data: u64
+    /// `xxh64("minecraft:tooltip_display", 0)`.
+    pub comp_tooltip_display: u64
 }
 
 /// Computes all `CachedHashes` once during state initialization.
@@ -118,6 +128,8 @@ pub fn cached_hashes_new() -> CachedHashes {
         sound_levelup: marrow.channel_hash(SOUND_PLAYER_LEVELUP)
         sound_chicken_egg: marrow.channel_hash(SOUND_CHICKEN_EGG)
         sync_channel: marrow.channel_hash(NET_CHANNEL_CONFIG_SYNC)
+        comp_custom_data: marrow.channel_hash(component.KEY_CUSTOM_DATA)
+        comp_tooltip_display: marrow.channel_hash(component.KEY_TOOLTIP_DISPLAY)
     }
 }
 
@@ -161,38 +173,61 @@ priv fn make_tome_item_def(flags: u32, tab_id: u32) -> content.ItemDef {
     }
 }
 
-/// Registers `xpbook:xp_tome` (in vanilla `minecraft:functional_blocks`) and the
-/// hidden legacy `xpbook:xp_book` conversion item into `pack`.
+/// Registers `xpbook:xp_tome` and deprecated `xpbook:xp_book` into `pack`, including
+/// `ITEM_NO_ANVIL`, declarative `MITD` custom fill bar and dynamic `isFoil`, and
+/// anchored multi-tab placement in `minecraft:functional_blocks` (after
+/// `minecraft:enchanting_table`) and `minecraft:ingredients` (after `minecraft:book`).
 pub fn register_content(mut pack: content.ContentPackBuilder) {
-    let tab_def: content.CreativeTabDef = content.CreativeTabDef {
-        id_hash: 0u64
-        name_off: 0u32
-        name_len: 0u32
-        title_off: 0u32
-        title_len: 0u32
-        icon_item_id: content.CREATIVE_TAB_ICON_NONE
-        sort_order: 0u16
-        flags: 0u16
-    }
-    // Existing vanilla tab: Mc264Adapter appends linked items to `minecraft:functional_blocks`
-    // and its search tab without creating a duplicate tab.
-    pack.add_creative_tab(VANILLA_NS, TAB_FUNCTIONAL_BLOCKS, "", tab_def)
-
-    // `xpbook:xp_tome`: non-stackable, non-damageable; glint is attached dynamically via
-    // `minecraft:enchantment_glint_override` whenever `stored_xp > 0`.
-    pack.add_item_in_tab(
+    // `xpbook:xp_tome`: non-stackable, non-damageable, vetoed in vanilla anvils.
+    // Explicit `MITD` placements put it in both vanilla tabs (and search) without
+    // creating a fallback `marrow:mods` tab.
+    pack.add_item(
         RES_NS,
         ITEM_XP_TOME,
-        make_tome_item_def(0u32, content.CREATIVE_TAB_UNASSIGNED),
+        make_tome_item_def(content.ITEM_NO_ANVIL, content.CREATIVE_TAB_UNASSIGNED),
+    )
+    let _bar_tome: bool = pack.set_item_bar(
+        RES_NS,
+        ITEM_XP_TOME,
+        KEY_STORED_XP,
+        KEY_MAX_XP,
+        DEFAULT_MAX_XP.to_u32(),
+        content.BAR_VIS_ALWAYS,
+        content.BAR_COLOR_HSV_DURABILITY,
+        0u32,
+        content.BAR_FLAG_FOIL_WHEN_POSITIVE,
+    )
+    let _tab_fn: bool = pack.add_item_tab_placement(
+        RES_NS,
+        ITEM_XP_TOME,
         VANILLA_NS,
         TAB_FUNCTIONAL_BLOCKS,
+        ANCHOR_ENCHANTING_TABLE,
+    )
+    let _tab_ing: bool = pack.add_item_tab_placement(
+        RES_NS,
+        ITEM_XP_TOME,
+        VANILLA_NS,
+        TAB_INGREDIENTS,
+        ANCHOR_BOOK,
     )
 
-    // Deprecated legacy `xpbook:xp_book`: hidden from creative tabs; right-click converts
-    // to `xpbook:xp_tome`.
+    // Deprecated legacy `xpbook:xp_book`: hidden from creative tabs, vetoed in anvils,
+    // dynamic glint whenever `1395 - getDamageValue() > 0` (no forced bar override).
     pack.add_item(
         RES_NS,
         ITEM_XP_BOOK,
-        make_tome_item_def(content.ITEM_GLINT, content.CREATIVE_TAB_HIDDEN),
+        make_tome_item_def(content.ITEM_NO_ANVIL, content.CREATIVE_TAB_HIDDEN),
+    )
+    let _bar_book: bool = pack.set_item_bar(
+        RES_NS,
+        ITEM_XP_BOOK,
+        "",
+        "",
+        OLD_MAX_STORAGE.to_u32(),
+        content.BAR_VIS_NONE,
+        content.BAR_COLOR_HSV_DURABILITY,
+        0u32,
+        content.BAR_FLAG_FOIL_WHEN_POSITIVE | content.BAR_FLAG_USE_DAMAGE_REMAINING,
     )
 }

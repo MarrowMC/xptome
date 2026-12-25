@@ -2,7 +2,7 @@
   "version": 1,
   "id": "02_ultrawide_reload",
   "title": "XP Tome Reload Persistence and 3440x1440 Ultrawide (guiScale 3)",
-  "description": "Verifies persisted XP Tome components in chest and player inventory after reload, zero ghost screens, and crisp 3440x1440 guiScale 3 rendering.",
+  "description": "Verifies persisted XP Tome components (including styled/enchanted siblings, chest, offhand, legacy-converted) after save/quit/reload, zero ghost screens, and crisp 3440x1440 guiScale 3 HSV bars, tooltips, and config screen.",
   "mods": [
     "xptome"
   ],
@@ -34,9 +34,8 @@
     "Command failed (result=0): /data ",
     "Command failed (result=0): /item ",
     "Command failed (result=0): /give ",
-    "Command failed (result=0): /save-all",
-    "xptome: retrieve_xp_orbs is enabled",
-    "Command failed (result=0): /tp "
+    "Command failed (result=0): /tp ",
+    "Command failed (result=0): /save-all"
   ],
   "seed": "0x6D6172726F77",
   "seed_u64": 120265299357559,
@@ -123,7 +122,7 @@
       "path": "/act",
       "body": {
         "type": "cmd",
-        "text": "/execute if items block 2 64 3 container.0 xpbook:xp_tome[minecraft:custom_data~{\"xpbook:stored_xp\":1395},minecraft:enchantment_glint_override=true] run say CHECK_RELOAD_CHEST_1395_OK"
+        "text": "/execute if items block 2 64 3 container.0 xpbook:xp_tome[minecraft:custom_data~{\"xpbook:stored_xp\":1395}] run say CHECK_RELOAD_CHEST_1395_OK"
       }
     },
     {
@@ -131,7 +130,7 @@
       "path": "/act",
       "body": {
         "type": "cmd",
-        "text": "/execute if items entity @p container.* xpbook:xp_tome[minecraft:custom_data~{\"xpbook:stored_xp\":1395}] run say CHECK_RELOAD_INV_1395_OK"
+        "text": "/execute if items entity @p hotbar.1 xpbook:xp_tome[minecraft:custom_data~{\"xpbook:stored_xp\":1395}] run say CHECK_RELOAD_INV_1395_OK"
       }
     },
     {
@@ -139,7 +138,15 @@
       "path": "/act",
       "body": {
         "type": "cmd",
-        "text": "/execute if items entity @p hotbar.3 xpbook:xp_tome[minecraft:custom_data~{\"xpbook:stored_xp\":160},minecraft:custom_name=\"Arcane Vault\"] run say CHECK_RELOAD_NAMED_160_OK"
+        "text": "/execute if items entity @p hotbar.5 xpbook:xp_tome[minecraft:custom_data~{\"xpbook:stored_xp\":160,\"other:keep\":42,\"xpbook:retrieve_xp_orbs\":1b},minecraft:enchantments~[{enchantments:\"minecraft:unbreaking\",levels:3}],minecraft:custom_name={text:\"Arcane Vault\",color:\"gold\",italic:false}] run say CHECK_RELOAD_STYLED_SIBLINGS_OK"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/execute if items entity @p hotbar.6 xpbook:xp_tome[minecraft:custom_data~{\"xpbook:stored_xp\":895},minecraft:custom_name=\"Heirloom\"] run say CHECK_RELOAD_HEIRLOOM_895_OK"
       }
     },
     {
@@ -193,7 +200,7 @@
           0.5
         ],
         "yaw": 0,
-        "pitch": -15,
+        "pitch": -35,
         "dim": 0
       }
     },
@@ -228,7 +235,7 @@
       "path": "/act",
       "body": {
         "type": "cmd",
-        "text": "/execute if entity @p[level=30] run say CHECK_RELOAD_RETRIEVE_LVL30_OK"
+        "text": "/execute if entity @p[level=30,nbt={XpTotal:1395}] run say CHECK_RELOAD_RETRIEVE_LVL30_OK"
       }
     },
     {
@@ -279,7 +286,7 @@
       "method": "POST",
       "path": "/wait",
       "body": {
-        "ticks": 10
+        "ticks": 8
       }
     },
     {
@@ -288,12 +295,12 @@
       "body": {
         "type": "teleport",
         "pos": [
-          0.5,
+          -0.2,
           64,
-          0.5
+          0.2
         ],
         "yaw": 0,
-        "pitch": 8,
+        "pitch": 10,
         "dim": 0
       }
     },
@@ -316,13 +323,75 @@
       "path": "/screenshot?stage=final",
       "expect_status": 200,
       "expect_content_type": "image/png",
-      "save": "09_survival_1440p.png"
+      "save": "17_survival_1440p.png"
     },
     {
       "type": "pixel_sanity",
-      "file": "09_survival_1440p.png",
+      "file": "17_survival_1440p.png",
       "max_checker_edges": 0,
       "reject_blank": true
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "KeyE",
+        "action": "tap"
+      }
+    },
+    {
+      "type": "wait_state",
+      "field": "client.screen_class",
+      "value": "net.minecraft.client.gui.screens.inventory.InventoryScreen",
+      "timeout_ms": 8000,
+      "poll_ms": 50
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "mouse_move",
+        "x": 591,
+        "y": 307,
+        "space": "gui"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 6
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/screenshot?stage=final",
+      "expect_status": 200,
+      "expect_content_type": "image/png",
+      "save": "18_tooltip_1440p.png"
+    },
+    {
+      "type": "pixel_sanity",
+      "file": "18_tooltip_1440p.png",
+      "max_checker_edges": 0,
+      "reject_blank": true
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "Escape",
+        "action": "tap"
+      }
+    },
+    {
+      "type": "wait_state",
+      "field": "client.screen_class",
+      "value": null,
+      "timeout_ms": 8000,
+      "poll_ms": 50
     },
     {
       "method": "POST",
@@ -393,11 +462,11 @@
       "path": "/screenshot?stage=final",
       "expect_status": 200,
       "expect_content_type": "image/png",
-      "save": "10_config_1440p.png"
+      "save": "19_config_1440p.png"
     },
     {
       "type": "pixel_sanity",
-      "file": "10_config_1440p.png",
+      "file": "19_config_1440p.png",
       "max_checker_edges": 0,
       "reject_blank": true
     },
