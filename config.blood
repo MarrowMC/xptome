@@ -1,0 +1,386 @@
+namespace xptome
+
+// Typed configuration model, strict fail-closed parsers, `.bcfg` persistence,
+// and versioned S2C sync packet matching upstream `Configuration.java` (v2.5.2).
+
+/// Config key for `max_xp` in `config/xptome.bcfg`.
+pub const CFG_KEY_MAX_XP: str = "xptome.max_xp"
+
+/// Config key for `retrieval_percentage` in `config/xptome.bcfg`.
+pub const CFG_KEY_RETRIEVAL_PCT: str = "xptome.retrieval_percentage"
+
+/// Config key for `retrieve_xp_orbs` in `config/xptome.bcfg`.
+pub const CFG_KEY_RETRIEVE_ORBS: str = "xptome.retrieve_xp_orbs"
+
+/// Config key for `retrieve_until_next_level` in `config/xptome.bcfg`.
+pub const CFG_KEY_RETRIEVE_NEXT: str = "xptome.retrieve_until_next_level"
+
+/// Config key for `store_until_previous_level` in `config/xptome.bcfg`.
+pub const CFG_KEY_STORE_PREV: str = "xptome.store_until_previous_level"
+
+/// Maximum accepted byte length for one parsed config value string.
+pub const CFG_MAX_VALUE_BYTES: u64 = 64u64
+
+/// Fixed byte length of the `xptome:config_sync` S2C packet.
+pub const CFG_SYNC_BYTES: u64 = 20u64
+
+/// Little-endian magic word `"XPTC"` for `xptome:config_sync`.
+pub const CFG_SYNC_MAGIC: u32 = 0x4354_5058u32
+
+/// Wire format version for `xptome:config_sync`.
+pub const CFG_SYNC_VERSION: u16 = 1u16
+
+priv const CFG_FLAG_ORBS: u16 = 1u16 << 0u16
+priv const CFG_FLAG_NEXT: u16 = 1u16 << 1u16
+priv const CFG_FLAG_PREV: u16 = 1u16 << 2u16
+priv const CFG_FLAG_MASK: u16 = CFG_FLAG_ORBS | CFG_FLAG_NEXT | CFG_FLAG_PREV
+
+/// Default XP Tome item configuration matching upstream `xptome.toml`.
+@derive(Copy)
+pub struct Config {
+    /// Maximum XP points an XP Tome can hold (`1..=2147483647`, default `1395`).
+    pub max_xp: i32
+    /// Fraction of XP returned on retrieval (`0.0..=1.0`, default `1.0`).
+    pub retrieval_percentage: f64
+    /// Spawn retrieved XP as experience orbs instead of adding directly (default `false`).
+    pub retrieve_xp_orbs: bool
+    /// Retrieve only enough XP to reach the player's next level (default `false`).
+    pub retrieve_until_next_level: bool
+    /// Store only enough XP to reach the player's previous level (default `false`).
+    pub store_until_previous_level: bool
+}
+
+/// Returns the default `Config` matching upstream `Configuration.java`.
+@budget(max_heap_allocs: 0)
+pub fn config_default() -> Config {
+    Config {
+        max_xp: DEFAULT_MAX_XP
+        retrieval_percentage: 1.0f64
+        retrieve_xp_orbs: false
+        retrieve_until_next_level: false
+        store_until_previous_level: false
+    }
+}
+
+/// Compares two `Config` structs for exact equality (comparing `f64` bitwise after normalizing `-0.0`).
+@budget(max_heap_allocs: 0)
+pub fn config_eq(a: Config, b: Config) -> bool {
+    let pa: f64 = if a.retrieval_percentage == 0.0f64 { 0.0f64 } else { a.retrieval_percentage }
+    let pb: f64 = if b.retrieval_percentage == 0.0f64 { 0.0f64 } else { b.retrieval_percentage }
+    a.max_xp == b.max_xp
+        && pa.to_bits() == pb.to_bits()
+        && a.retrieve_xp_orbs == b.retrieve_xp_orbs
+        && a.retrieve_until_next_level == b.retrieve_until_next_level
+        && a.store_until_previous_level == b.store_until_previous_level
+}
+
+/// Returns `true` when all fields of `cfg` lie within upstream `ModConfigSpec` bounds.
+@budget(max_heap_allocs: 0)
+pub fn config_is_valid(cfg: Config) -> bool {
+    cfg.max_xp >= MIN_MAX_XP
+        && std.f64.is_finite(cfg.retrieval_percentage)
+        && cfg.retrieval_percentage >= 0.0f64
+        && cfg.retrieval_percentage <= 1.0f64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+@budget(max_heap_allocs: 0)
+priv fn to_ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+/// Compares `raw` (with leading/trailing ASCII whitespace trimmed) to lowercase `expected`
+/// case-insensitively with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn eq_ascii_trimmed_ci(raw: str, expected: str) -> bool {
+    let lo: u64 = 0u64
+    let hi: u64 = raw.len()
+    while lo < hi && is_ascii_ws(raw.byte(lo)) {
+        lo += 1u64
+    }
+    while hi > lo && is_ascii_ws(raw.byte(hi - 1u64)) {
+        hi -= 1u64
+    }
+    if hi - lo != expected.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < expected.len() {
+        if to_ascii_lower(raw.byte(lo + i)) != to_ascii_lower(expected.byte(i)) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Strictly parses `"true"` or `"false"` (ASCII-trimmed, case-insensitive).
+@budget(max_heap_allocs: 0)
+pub fn parse_bool_strict(raw: str) -> Option<bool> {
+    if raw.len() > CFG_MAX_VALUE_BYTES {
+        return .None
+    }
+    if eq_ascii_trimmed_ci(raw, "true") {
+        .Some(true)
+    } else if eq_ascii_trimmed_ci(raw, "false") {
+        .Some(false)
+    } else {
+        .None
+    }
+}
+
+/// Strictly parses an unsigned decimal `max_xp` in `1..=2147483647` (ASCII-trimmed, digits only).
+@budget(max_heap_allocs: 0)
+pub fn parse_max_xp(raw: str) -> Option<i32> {
+    if raw.len() > CFG_MAX_VALUE_BYTES {
+        return .None
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = raw.len()
+    while lo < hi && is_ascii_ws(raw.byte(lo)) {
+        lo += 1u64
+    }
+    while hi > lo && is_ascii_ws(raw.byte(hi - 1u64)) {
+        hi -= 1u64
+    }
+    if lo >= hi {
+        return .None
+    }
+    let acc: u64 = 0u64
+    let limit: u64 = MAX_XP_LIMIT.to_u64()
+    let i: u64 = lo
+    while i < hi {
+        let b: u8 = raw.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        acc = acc * 10u64 + (b - 48u8).to_u64()
+        if acc > limit {
+            return .None
+        }
+        i += 1u64
+    }
+    if acc < MIN_MAX_XP.to_u64() {
+        .None
+    } else {
+        .Some(acc.to_i32())
+    }
+}
+
+/// Strictly parses a finite `retrieval_percentage` in `[0.0, 1.0]`, rejecting `NaN`, `Inf`,
+/// negative values (including `-0.0` with a minus sign), and oversized strings.
+pub fn parse_retrieval_percentage(raw: str) -> Option<f64> {
+    if raw.len() > CFG_MAX_VALUE_BYTES {
+        return .None
+    }
+    let t: str = raw.trim()
+    if t.is_empty() {
+        return .None
+    }
+    // Reject leading signs, hex floats, and NaN/Inf tokens explicitly.
+    let first: u8 = t.byte(0u64)
+    if (first < 48u8 || first > 57u8) && first != 46u8 {
+        return .None
+    }
+    let parsed: Option<f64> = try {
+        .Some(std.num.parse_f64(t)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    let .Some(v) = parsed else { return .None }
+    if !std.f64.is_finite(v) || v < 0.0f64 || v > 1.0f64 {
+        return .None
+    }
+    .Some(if v == 0.0f64 { 0.0f64 } else { v })
+}
+
+/// Returns `"true"` or `"false"` for `v`.
+@budget(max_heap_allocs: 0)
+pub fn bool_str(v: bool) -> str {
+    if v { "true" } else { "false" }
+}
+
+/// Formats `retrieval_percentage` cleanly as a decimal string in `0.0..=1.0`
+/// (up to 6 fractional digits, trimming trailing zeros past the first decimal place).
+pub fn format_retrieval_percentage(raw: f64) -> str {
+    let v: f64 = sanitize_retrieval_pct(raw)
+    if v >= 1.0f64 {
+        return "1.0"
+    }
+    if v <= 0.0f64 {
+        return "0.0"
+    }
+    let scaled: u64 = std.f64.floor(v * 1_000_000.0f64 + 0.5f64).to_u64()
+    if scaled >= 1_000_000u64 {
+        return "1.0"
+    }
+    if scaled == 0u64 {
+        return "0.0"
+    }
+    let digits: [u8; 6] = [48u8; 6]
+    let rem: u64 = scaled
+    let k: u64 = 6u64
+    while k > 0u64 {
+        k -= 1u64
+        digits[k] = (48u64 + (rem % 10u64)).to_u8()
+        rem = rem / 10u64
+    }
+    let keep: u64 = 6u64
+    while keep > 1u64 && digits[keep - 1u64] == 48u8 {
+        keep -= 1u64
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2u64 + keep)
+    out.push_str("0.")
+    out.push_bytes(digits[0u64..keep])
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => "1.0",
+    }
+}
+
+/// Formats `retrieval_percentage` as a rounded integer percentage label such as `"75%"`.
+pub fn format_pct_label(raw: f64) -> str {
+    let v: f64 = sanitize_retrieval_pct(raw)
+    let p: u64 = std.f64.floor(v * 100.0f64 + 0.5f64).to_u64()
+    let clamped: u64 = if p > 100u64 { 100u64 } else { p }
+    let s: str = ""
+    std.text.push_u64(mut s, clamped)
+    s.push("%")
+    s
+}
+
+/// Reads a single named field from `cfg` (accepts upstream snake_case keys and camelCase aliases).
+pub fn config_get_field(cfg: Config, key: str) -> Option<str> {
+    if eq_ascii_trimmed_ci(key, "max_xp") || eq_ascii_trimmed_ci(key, "maxxp") {
+        let s: str = ""
+        std.text.push_i64(mut s, cfg.max_xp.to_i64())
+        .Some(move s)
+    } else if eq_ascii_trimmed_ci(key, "retrieval_percentage") || eq_ascii_trimmed_ci(key, "retrievalpercentage") {
+        .Some(format_retrieval_percentage(cfg.retrieval_percentage))
+    } else if eq_ascii_trimmed_ci(key, "retrieve_xp_orbs") || eq_ascii_trimmed_ci(key, "retrievexporbs") {
+        .Some(bool_str(cfg.retrieve_xp_orbs))
+    } else if eq_ascii_trimmed_ci(key, "retrieve_until_next_level") || eq_ascii_trimmed_ci(key, "retrieveuntilnextlevel") {
+        .Some(bool_str(cfg.retrieve_until_next_level))
+    } else if eq_ascii_trimmed_ci(key, "store_until_previous_level") || eq_ascii_trimmed_ci(key, "storeuntilpreviouslevel") {
+        .Some(bool_str(cfg.store_until_previous_level))
+    } else {
+        .None
+    }
+}
+
+/// Updates a single named field on `cfg`, returning `false` without mutating on unknown key or invalid value.
+pub fn config_set_field(mut cfg: Config, key: str, val: str) -> bool {
+    if eq_ascii_trimmed_ci(key, "max_xp") || eq_ascii_trimmed_ci(key, "maxxp") {
+        let .Some(v) = parse_max_xp(val) else { return false }
+        cfg.max_xp = v
+        true
+    } else if eq_ascii_trimmed_ci(key, "retrieval_percentage") || eq_ascii_trimmed_ci(key, "retrievalpercentage") {
+        let .Some(v) = parse_retrieval_percentage(val) else { return false }
+        cfg.retrieval_percentage = v
+        true
+    } else if eq_ascii_trimmed_ci(key, "retrieve_xp_orbs") || eq_ascii_trimmed_ci(key, "retrievexporbs") {
+        let .Some(v) = parse_bool_strict(val) else { return false }
+        cfg.retrieve_xp_orbs = v
+        true
+    } else if eq_ascii_trimmed_ci(key, "retrieve_until_next_level") || eq_ascii_trimmed_ci(key, "retrieveuntilnextlevel") {
+        let .Some(v) = parse_bool_strict(val) else { return false }
+        cfg.retrieve_until_next_level = v
+        true
+    } else if eq_ascii_trimmed_ci(key, "store_until_previous_level") || eq_ascii_trimmed_ci(key, "storeuntilpreviouslevel") {
+        let .Some(v) = parse_bool_strict(val) else { return false }
+        cfg.store_until_previous_level = v
+        true
+    } else {
+        false
+    }
+}
+
+/// Loads `Config` from `config/xptome.bcfg` via `marrow.Save`, falling back per-field to
+/// upstream defaults if a key is absent or malformed.
+pub fn config_load() -> Config needs { marrow.Save } {
+    let def: Config = config_default()
+    let raw_max: str = marrow.Save.cfg_get(CFG_KEY_MAX_XP, "1395")
+    let raw_pct: str = marrow.Save.cfg_get(CFG_KEY_RETRIEVAL_PCT, "1.0")
+    let raw_orbs: str = marrow.Save.cfg_get(CFG_KEY_RETRIEVE_ORBS, "false")
+    let raw_next: str = marrow.Save.cfg_get(CFG_KEY_RETRIEVE_NEXT, "false")
+    let raw_prev: str = marrow.Save.cfg_get(CFG_KEY_STORE_PREV, "false")
+    Config {
+        max_xp: parse_max_xp(raw_max) ?? def.max_xp
+        retrieval_percentage: parse_retrieval_percentage(raw_pct) ?? def.retrieval_percentage
+        retrieve_xp_orbs: parse_bool_strict(raw_orbs) ?? def.retrieve_xp_orbs
+        retrieve_until_next_level: parse_bool_strict(raw_next) ?? def.retrieve_until_next_level
+        store_until_previous_level: parse_bool_strict(raw_prev) ?? def.store_until_previous_level
+    }
+}
+
+/// Persists `cfg` to `config/xptome.bcfg` via `marrow.Save` (only valid values are written).
+pub fn config_save(cfg: Config) needs { marrow.Save } {
+    let safe_max: i32 = if cfg.max_xp < MIN_MAX_XP { DEFAULT_MAX_XP } else { cfg.max_xp }
+    let max_s: str = ""
+    std.text.push_i64(mut max_s, safe_max.to_i64())
+    let pct_s: str = format_retrieval_percentage(cfg.retrieval_percentage)
+    marrow.Save.cfg_set(CFG_KEY_MAX_XP, max_s)
+    marrow.Save.cfg_set(CFG_KEY_RETRIEVAL_PCT, pct_s)
+    marrow.Save.cfg_set(CFG_KEY_RETRIEVE_ORBS, bool_str(cfg.retrieve_xp_orbs))
+    marrow.Save.cfg_set(CFG_KEY_RETRIEVE_NEXT, bool_str(cfg.retrieve_until_next_level))
+    marrow.Save.cfg_set(CFG_KEY_STORE_PREV, bool_str(cfg.store_until_previous_level))
+}
+
+/// Encodes `cfg` into a fixed 20-byte `xptome:config_sync` S2C packet.
+@budget(max_heap_allocs: 0)
+pub fn encode_config_sync(cfg: Config) -> [u8; 20] {
+    let out: [u8; 20] = [0u8; 20]
+    let flags: u16 = 0u16
+    if cfg.retrieve_xp_orbs { flags = flags | CFG_FLAG_ORBS }
+    if cfg.retrieve_until_next_level { flags = flags | CFG_FLAG_NEXT }
+    if cfg.store_until_previous_level { flags = flags | CFG_FLAG_PREV }
+    let safe_max: i32 = if cfg.max_xp < MIN_MAX_XP { DEFAULT_MAX_XP } else { cfg.max_xp }
+    let safe_pct: f64 = sanitize_retrieval_pct(cfg.retrieval_percentage)
+    wire.put_u32_le(mut out, 0u64, CFG_SYNC_MAGIC)
+    wire.put_u16_le(mut out, 4u64, CFG_SYNC_VERSION)
+    wire.put_u16_le(mut out, 6u64, flags)
+    wire.put_i32_le(mut out, 8u64, safe_max)
+    wire.put_u64_le(mut out, 12u64, safe_pct.to_bits())
+    out
+}
+
+/// Strictly decodes a 20-byte `xptome:config_sync` S2C packet, failing closed on
+/// wrong length, bad magic/version, reserved flag bits, `max_xp < 1`, or non-finite /
+/// out-of-range `retrieval_percentage`.
+@budget(max_heap_allocs: 0)
+pub fn decode_config_sync(raw: [u8]) -> Option<Config> {
+    if raw.len() != CFG_SYNC_BYTES {
+        return .None
+    }
+    if wire.get_u32_le(raw, 0u64) != CFG_SYNC_MAGIC {
+        return .None
+    }
+    if wire.get_u16_le(raw, 4u64) != CFG_SYNC_VERSION {
+        return .None
+    }
+    let flags: u16 = wire.get_u16_le(raw, 6u64)
+    if (flags & (0xFFFFu16 ^ CFG_FLAG_MASK)) != 0u16 {
+        return .None
+    }
+    let max_xp: i32 = wire.get_i32_le(raw, 8u64)
+    if max_xp < MIN_MAX_XP {
+        return .None
+    }
+    let pct_bits: u64 = wire.get_u64_le(raw, 12u64)
+    let pct: f64 = std.f64.from_bits(pct_bits)
+    if !std.f64.is_finite(pct) || pct < 0.0f64 || pct > 1.0f64 {
+        return .None
+    }
+    .Some(Config {
+        max_xp: max_xp
+        retrieval_percentage: if pct == 0.0f64 { 0.0f64 } else { pct }
+        retrieve_xp_orbs: (flags & CFG_FLAG_ORBS) != 0u16
+        retrieve_until_next_level: (flags & CFG_FLAG_NEXT) != 0u16
+        store_until_previous_level: (flags & CFG_FLAG_PREV) != 0u16
+    })
+}

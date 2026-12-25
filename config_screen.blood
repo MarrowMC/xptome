@@ -1,0 +1,505 @@
+namespace xptome
+
+// Native Minecraft-style in-game configuration screen built strictly on
+// `kit_vanilla.*_sdk` and `marrow.Ui` (integer pixel grid, `radius_px = 0`,
+// stepped 9-slice bevels, single recessed list well, chunky beveled buttons,
+// notched slider, square beveled checkboxes, two-step Escape on the numeric
+// input box, zero rounded pills or web-style cards).
+
+/// Non-zero local `MarrowScreen` identifier (`"XP"` = `0x5850`).
+pub const CONFIG_SCREEN_ID: u16 = 0x5850u16
+
+/// Preferred logical width of the config panel in GUI pixels.
+pub const CONFIG_PANEL_W: f32 = 308.0f32
+
+/// Preferred logical height of the config panel in GUI pixels.
+pub const CONFIG_PANEL_H: f32 = 190.0f32
+
+/// Maximum digits allowed in the `max_xp` numeric input box (`"2147483647"` is 10 digits).
+pub const MAX_XP_INPUT_DIGITS: u64 = 10u64
+
+priv const CS_BACKDROP_RGBA: u32 = 0x0000_0099u32
+priv const CS_ROW_ALT_RGBA: u32 = 0xFFFF_FF0Au32
+priv const CS_INPUT_BG_RGBA: u32 = 0x0B0C_0EFFu32
+priv const CS_INPUT_BORDER_IDLE: u32 = 0x5A5E_66FFu32
+priv const CS_INPUT_BORDER_FOCUS: u32 = 0xFFFF_FFFFu32
+priv const CS_INPUT_BORDER_BAD: u32 = 0xFF55_55FFu32
+priv const CS_INPUT_TEXT_OK: u32 = 0xE8E8_E8FFu32
+priv const CS_INPUT_TEXT_BAD: u32 = 0xFF6B_6BFFu32
+priv const CS_PAD: f32 = 10.0f32
+priv const CS_HEADER_H: f32 = 22.0f32
+priv const CS_ROW_H: f32 = 24.0f32
+priv const CS_WELL_PAD: f32 = 4.0f32
+priv const CS_FOOTER_H: f32 = 20.0f32
+priv const CS_GAP: f32 = 6.0f32
+priv const CS_CTRL_W: f32 = 118.0f32
+priv const CS_CTRL_H: f32 = 18.0f32
+priv const CS_STEP_W: f32 = 18.0f32
+
+/// Session-only mutable state for the config screen's `max_xp` text field.
+pub struct ConfigUiDraft {
+    /// Editable draft configuration.
+    pub cfg: Config
+    /// Raw ASCII digit text currently shown in the `max_xp` input box.
+    pub max_xp_text: str
+    /// Whether the `max_xp` input box currently holds keyboard focus.
+    pub max_xp_focused: bool
+    /// Whether `max_xp_text` parses as a valid `1..=2147483647` integer.
+    pub max_xp_valid: bool
+    /// Blink counter in client ticks for the text caret.
+    pub caret_ticks: u32
+}
+
+/// Creates a fresh `ConfigUiDraft` synchronized with `cfg`.
+pub fn config_ui_draft_from(cfg: Config) -> ConfigUiDraft {
+    let s: str = ""
+    std.text.push_i64(mut s, cfg.max_xp.to_i64())
+    ConfigUiDraft {
+        cfg: cfg
+        max_xp_text: move s
+        max_xp_focused: false
+        max_xp_valid: cfg.max_xp >= MIN_MAX_XP
+        caret_ticks: 0u32
+    }
+}
+
+/// Syncs `draft.max_xp_text` from `draft.cfg.max_xp` and marks it valid.
+pub fn sync_max_xp_text(mut draft: ConfigUiDraft) {
+    let s: str = ""
+    std.text.push_i64(mut s, draft.cfg.max_xp.to_i64())
+    draft.max_xp_text = move s
+    draft.max_xp_valid = draft.cfg.max_xp >= MIN_MAX_XP
+}
+
+/// Steps `max_xp` down (`delta < 0`) or up (`delta > 0`) to the adjacent full Minecraft XP level.
+@budget(max_heap_allocs: 0)
+pub fn step_max_xp_by_level(cur: i32, delta: i32) -> i32 {
+    let safe: i32 = if cur < MIN_MAX_XP { MIN_MAX_XP } else { cur }
+    let lvl: i32 = level_for_xp(safe.to_i64())
+    let base: i64 = xp_for_level(lvl)
+    if delta < 0i32 {
+        let target_lvl: i32 = if safe.to_i64() > base { lvl } else { lvl - 1i32 }
+        if target_lvl <= 0i32 {
+            return MIN_MAX_XP
+        }
+        let v: i64 = xp_for_level(target_lvl)
+        if v < 1i64 { MIN_MAX_XP } else { v.to_i32() }
+    } else if delta > 0i32 {
+        if lvl >= MAX_I32_XP_LEVEL {
+            return MAX_XP_LIMIT
+        }
+        let v: i64 = xp_for_level(lvl + 1i32)
+        if v > MAX_XP_LIMIT.to_i64() { MAX_XP_LIMIT } else { v.to_i32() }
+    } else {
+        safe
+    }
+}
+
+/// Applies typed ASCII digits and `Backspace` / `Enter` to a focused `max_xp` box.
+pub fn edit_max_xp_text(mut draft: ConfigUiDraft, typed: [u32], backspace: bool, enter: bool) {
+    if !draft.max_xp_focused {
+        return
+    }
+    let changed: bool = false
+    if backspace && draft.max_xp_text.len() > 0u64 {
+        let new_len: u64 = draft.max_xp_text.len() - 1u64
+        let raw: Vec<u8> = std.bytes.of_str(draft.max_xp_text)
+        let next: str = try {
+            std.text.from_utf8_slice(raw.view_of()[0u64..new_len])?
+        } catch {
+            std.Malformed { .. } => "",
+        }
+        draft.max_xp_text = move next
+        changed = true
+    }
+    let i: u64 = 0u64
+    while i < typed.len() {
+        let cp: u32 = typed[i]
+        if cp >= 48u32 && cp <= 57u32 && draft.max_xp_text.len() < MAX_XP_INPUT_DIGITS {
+            let b: [u8; 1] = [cp.to_u8()]
+            let ch: str = try {
+                std.text.from_utf8_slice(b)?
+            } catch {
+                std.Malformed { .. } => "",
+            }
+            if !ch.is_empty() {
+                draft.max_xp_text.push(ch)
+                changed = true
+            }
+        }
+        i += 1u64
+    }
+    if changed {
+        if parse_max_xp(draft.max_xp_text) is .Some(v) {
+            draft.cfg.max_xp = v
+            draft.max_xp_valid = true
+        } else {
+            draft.max_xp_valid = false
+        }
+    }
+    if enter {
+        if parse_max_xp(draft.max_xp_text) is .Some(v) {
+            draft.cfg.max_xp = v
+            sync_max_xp_text(mut draft)
+        }
+        draft.max_xp_focused = false
+    }
+}
+
+/// Integer-snapped geometry of the XP Tome config screen.
+@derive(Copy)
+pub struct ConfigScreenLayout {
+    /// Outer 9-slice panel rectangle.
+    pub panel: marrow.Rect
+    /// Single recessed inset well holding all 5 config rows.
+    pub well: marrow.Rect
+    /// Row 0 (`max_xp`).
+    pub row_max_xp: marrow.Rect
+    /// Row 1 (`retrieval_percentage`).
+    pub row_pct: marrow.Rect
+    /// Row 2 (`retrieve_xp_orbs`).
+    pub row_orbs: marrow.Rect
+    /// Row 3 (`retrieve_until_next_level`).
+    pub row_next: marrow.Rect
+    /// Row 4 (`store_until_previous_level`).
+    pub row_prev: marrow.Rect
+    /// `[-]` level-step button for `max_xp`.
+    pub btn_max_minus: marrow.Rect
+    /// Editable numeric box for `max_xp`.
+    pub box_max_xp: marrow.Rect
+    /// `[+]` level-step button for `max_xp`.
+    pub btn_max_plus: marrow.Rect
+    /// Notched slider for `retrieval_percentage`.
+    pub slider_pct: marrow.Rect
+    /// Footer `Reset` button.
+    pub btn_reset: marrow.Rect
+    /// Footer `Cancel` button.
+    pub btn_cancel: marrow.Rect
+    /// Footer `Done` button.
+    pub btn_done: marrow.Rect
+}
+
+/// Action returned by one rendered frame of `draw_config_screen`.
+@derive(Copy, Eq)
+pub enum ConfigScreenAction {
+    /// Keep screen open.
+    None
+    /// Save `draft.cfg` and close the screen.
+    SaveAndClose
+    /// Discard `draft` and close the screen.
+    CancelAndClose
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cs_min(a: f32, b: f32) -> f32 {
+    if a < b { a } else { b }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cs_max(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+/// Computes integer-snapped, viewport-centered `ConfigScreenLayout` for `(raw_vw, raw_vh)`.
+@budget(max_heap_allocs: 0)
+pub fn compute_config_layout(raw_vw: f32, raw_vh: f32) -> ConfigScreenLayout {
+    let vw: f32 = if std.f32.is_finite(raw_vw) && raw_vw > 0.0f32 { std.f32.floor(raw_vw) } else { 320.0f32 }
+    let vh: f32 = if std.f32.is_finite(raw_vh) && raw_vh > 0.0f32 { std.f32.floor(raw_vh) } else { 200.0f32 }
+    let pw: f32 = std.f32.floor(cs_max(236.0f32, cs_min(CONFIG_PANEL_W, vw - 16.0f32)))
+    let ph: f32 = std.f32.floor(cs_max(170.0f32, cs_min(CONFIG_PANEL_H, vh - 12.0f32)))
+    let px: f32 = std.f32.floor(cs_max(0.0f32, (vw - pw) * 0.5f32))
+    let py: f32 = std.f32.floor(cs_max(0.0f32, (vh - ph) * 0.5f32))
+
+    let inner_x: f32 = px + CS_PAD
+    let inner_w: f32 = pw - CS_PAD * 2.0f32
+    let footer_y: f32 = py + ph - CS_PAD - CS_FOOTER_H
+    let well_y: f32 = py + CS_HEADER_H
+    let well_h: f32 = cs_max(108.0f32, footer_y - CS_GAP - well_y)
+
+    let rx: f32 = inner_x + CS_WELL_PAD
+    let rw: f32 = inner_w - CS_WELL_PAD * 2.0f32
+    let row_h: f32 = std.f32.floor(cs_min(CS_ROW_H, (well_h - CS_WELL_PAD * 2.0f32) / 5.0f32))
+    let rows_total: f32 = row_h * 5.0f32
+    let ry0: f32 = well_y + std.f32.floor((well_h - rows_total) * 0.5f32)
+    let ry1: f32 = ry0 + row_h
+    let ry2: f32 = ry1 + row_h
+    let ry3: f32 = ry2 + row_h
+    let ry4: f32 = ry3 + row_h
+
+    let ctrl_w: f32 = std.f32.floor(cs_min(CS_CTRL_W, rw * 0.48f32))
+    let ctrl_h: f32 = std.f32.floor(cs_min(CS_CTRL_H, row_h - 4.0f32))
+    let ctrl_x: f32 = rx + rw - ctrl_w - 4.0f32
+    let ctrl_oy: f32 = std.f32.floor((row_h - ctrl_h) * 0.5f32)
+
+    let box_gap: f32 = 2.0f32
+    let box_w: f32 = cs_max(40.0f32, ctrl_w - CS_STEP_W * 2.0f32 - box_gap * 2.0f32)
+    let minus_x: f32 = ctrl_x
+    let box_x: f32 = minus_x + CS_STEP_W + box_gap
+    let plus_x: f32 = box_x + box_w + box_gap
+
+    let third_gap: f32 = 4.0f32
+    let third_w: f32 = std.f32.floor((inner_w - third_gap * 2.0f32) / 3.0f32)
+    let third_last_w: f32 = inner_w - (third_w + third_gap) * 2.0f32
+    let bx0: f32 = inner_x
+    let bx1: f32 = bx0 + third_w + third_gap
+    let bx2: f32 = bx1 + third_w + third_gap
+
+    ConfigScreenLayout {
+        panel: marrow.rect(px, py, pw, ph)
+        well: marrow.rect(inner_x, well_y, inner_w, well_h)
+        row_max_xp: marrow.rect(rx, ry0, rw, row_h)
+        row_pct: marrow.rect(rx, ry1, rw, row_h)
+        row_orbs: marrow.rect(rx, ry2, rw, row_h)
+        row_next: marrow.rect(rx, ry3, rw, row_h)
+        row_prev: marrow.rect(rx, ry4, rw, row_h)
+        btn_max_minus: marrow.rect(minus_x, ry0 + ctrl_oy, CS_STEP_W, ctrl_h)
+        box_max_xp: marrow.rect(box_x, ry0 + ctrl_oy, box_w, ctrl_h)
+        btn_max_plus: marrow.rect(plus_x, ry0 + ctrl_oy, CS_STEP_W, ctrl_h)
+        slider_pct: marrow.rect(ctrl_x, ry1 + ctrl_oy, ctrl_w, ctrl_h)
+        btn_reset: marrow.rect(bx0, footer_y, third_w, CS_FOOTER_H)
+        btn_cancel: marrow.rect(bx1, footer_y, third_w, CS_FOOTER_H)
+        btn_done: marrow.rect(bx2, footer_y, third_last_w, CS_FOOTER_H)
+    }
+}
+
+priv fn cs_fill(r: marrow.Rect, rgba: u32) needs { marrow.Ui } {
+    if !(r.w > 0.0f32) || !(r.h > 0.0f32) {
+        return
+    }
+    marrow.Ui.surface(
+        kit_vanilla.snap_rect(r),
+        marrow.SurfaceStyle {
+            mode: marrow.SURF_SOLID_RECT
+            rgba0: rgba
+            rgba1: 0u32
+            radius_px: 0u8
+            border_half_px: 0u8
+            uv: (0u16, 0u16, 0u16, 0u16)
+            aux: (0u8, 0u8, 0u8, 0u8)
+            flags: 0u8
+        },
+    )
+}
+
+priv fn cs_frame_1px(r: marrow.Rect, rgba: u32) needs { marrow.Ui } {
+    let sr: marrow.Rect = kit_vanilla.snap_rect(r)
+    if sr.w < 2.0f32 || sr.h < 2.0f32 {
+        return
+    }
+    cs_fill(marrow.rect(sr.x, sr.y, sr.w, 1.0f32), rgba)
+    cs_fill(marrow.rect(sr.x, sr.y + sr.h - 1.0f32, sr.w, 1.0f32), rgba)
+    cs_fill(marrow.rect(sr.x, sr.y, 1.0f32, sr.h), rgba)
+    cs_fill(marrow.rect(sr.x + sr.w - 1.0f32, sr.y, 1.0f32, sr.h), rgba)
+}
+
+/// Wraps plain text on ASCII spaces into lines of at most `max_cols` bytes.
+pub fn wrap_tooltip_text(text: str, max_cols: u64) -> Vec<str> {
+    let lines: Vec<str> = Vec.new<str>()
+    if text.is_empty() || max_cols == 0u64 {
+        return lines
+    }
+    let words: Vec<str> = text.split(" ")
+    let cur: str = ""
+    let i: u64 = 0u64
+    while i < words.len() {
+        let w: str = words[i].clone()
+        if !w.is_empty() {
+            if cur.is_empty() {
+                cur = move w
+            } else if cur.len() + 1u64 + w.len() <= max_cols {
+                cur.push(" ")
+                cur.push(w)
+            } else {
+                lines.push(cur.clone())
+                cur = move w
+            }
+        }
+        i += 1u64
+    }
+    if !cur.is_empty() {
+        lines.push(move cur)
+    }
+    lines
+}
+
+/// Renders one frame of the XP Tome config screen and returns the triggered action.
+pub fn draw_config_screen(mut draft: ConfigUiDraft) -> ConfigScreenAction needs { marrow.Ui, marrow.Input, marrow.Assets } {
+    let (raw_vw, raw_vh): (f32, f32) = marrow.Ui.viewport()
+    if !std.f32.is_finite(raw_vw) || !std.f32.is_finite(raw_vh) || !(raw_vw > 0.0f32) || !(raw_vh > 0.0f32) {
+        return .None
+    }
+    let vw: f32 = std.f32.floor(raw_vw)
+    let vh: f32 = std.f32.floor(raw_vh)
+    let lay: ConfigScreenLayout = compute_config_layout(vw, vh)
+    let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.dark()
+
+    // Full-screen dim backdrop and mouse capture so clicks never leak to the 3D world.
+    cs_fill(marrow.rect(0.0f32, 0.0f32, vw, vh), CS_BACKDROP_RGBA)
+    marrow.Ui.capture_mouse()
+
+    let title: str = tr("config.xptome.title", "XP Tome Config")
+    kit_vanilla.container_panel_sdk(th, "xpt.cfg.panel", title, lay.panel)
+    let _inner: marrow.Rect = kit_vanilla.mc_list_well_sdk(th, "xpt.cfg.well", lay.well)
+
+    // Subtle alternating row shading inside the single recessed well.
+    cs_fill(lay.row_pct, CS_ROW_ALT_RGBA)
+    cs_fill(lay.row_next, CS_ROW_ALT_RGBA)
+
+    let lh: f32 = marrow.Ui.line_height(0u8, 1.0f32)
+
+    // Row 0: Max XP (with [-] [digits] [+]).
+    let lbl_max: str = tr("config.xptome.max_xp", "Max XP")
+    let max_ty: f32 = kit_vanilla.snap_px(lay.row_max_xp.y + (lay.row_max_xp.h - lh) * 0.5f32)
+    kit_vanilla.mc_label_sdk(th, "xpt.cfg.max_label", lbl_max, lay.row_max_xp.x + 5.0f32, max_ty)
+
+    if kit_vanilla.mc_button_sdk(th, "xpt.cfg.max_minus", "-", draft.cfg.max_xp > MIN_MAX_XP, lay.btn_max_minus) {
+        draft.cfg.max_xp = step_max_xp_by_level(draft.cfg.max_xp, -1i32)
+        sync_max_xp_text(mut draft)
+        draft.max_xp_focused = false
+    }
+    if kit_vanilla.mc_button_sdk(th, "xpt.cfg.max_plus", "+", draft.cfg.max_xp < MAX_XP_LIMIT, lay.btn_max_plus) {
+        draft.cfg.max_xp = step_max_xp_by_level(draft.cfg.max_xp, 1i32)
+        sync_max_xp_text(mut draft)
+        draft.max_xp_focused = false
+    }
+
+    let box_inter: marrow.Interaction = marrow.Ui.sense_ex(
+        "xpt.cfg.max_input",
+        marrow.UiRole.Input,
+        draft.max_xp_text,
+        draft.cfg.max_xp.to_f32(),
+        draft.max_xp_focused,
+        true,
+        lay.box_max_xp,
+    )
+    if box_inter.clicked {
+        draft.max_xp_focused = true
+        draft.caret_ticks = 0u32
+    }
+    if draft.max_xp_focused {
+        let chars: [u32; 16] = [0u32; 16]
+        let cn: u32 = marrow.Input.typed_chars(mut chars)
+        let n: u64 = if cn.to_u64() < 16u64 { cn.to_u64() } else { 16u64 }
+        let bs: bool = marrow.Input.key_just_pressed(marrow.KEY_BACKSPACE)
+        let ent: bool = marrow.Input.key_just_pressed(marrow.KEY_ENTER)
+        edit_max_xp_text(mut draft, chars[0u64..n], bs, ent)
+    }
+
+    let rim: u32 = if !draft.max_xp_valid {
+        CS_INPUT_BORDER_BAD
+    } else if draft.max_xp_focused || box_inter.hovered {
+        CS_INPUT_BORDER_FOCUS
+    } else {
+        CS_INPUT_BORDER_IDLE
+    }
+    cs_fill(lay.box_max_xp, CS_INPUT_BG_RGBA)
+    cs_frame_1px(lay.box_max_xp, rim)
+    let shown_txt: str = draft.max_xp_text.clone()
+    if draft.max_xp_focused && ((draft.caret_ticks / 10u32) & 1u32) == 0u32 {
+        shown_txt.push("_")
+    }
+    let txt_col: u32 = if draft.max_xp_valid { CS_INPUT_TEXT_OK } else { CS_INPUT_TEXT_BAD }
+    let box_ty: f32 = kit_vanilla.snap_px(lay.box_max_xp.y + (lay.box_max_xp.h - lh) * 0.5f32)
+    kit_vanilla.mc_label_styled_sdk("", shown_txt, lay.box_max_xp.x + 4.0f32, box_ty, 1.0f32, txt_col, true)
+
+    // Row 1: Retrieval % notched slider (0..100, step 1; keeps sub-1% precision unless moved).
+    let lbl_pct: str = tr("config.xptome.retrieval_percentage", "Retrieval %")
+    let pct_ty: f32 = kit_vanilla.snap_px(lay.row_pct.y + (lay.row_pct.h - lh) * 0.5f32)
+    kit_vanilla.mc_label_sdk(th, "xpt.cfg.pct_label", lbl_pct, lay.row_pct.x + 5.0f32, pct_ty)
+    let cur_pct_int: f32 = std.f64.floor(sanitize_retrieval_pct(draft.cfg.retrieval_percentage) * 100.0f64 + 0.5f64).to_f32()
+    let pct_lbl: str = format_pct_label(draft.cfg.retrieval_percentage)
+    let next_pct_int: f32 = kit_vanilla.mc_slider_sdk(
+        th,
+        "xpt.cfg.pct_slider",
+        pct_lbl,
+        cur_pct_int,
+        0.0f32,
+        100.0f32,
+        1.0f32,
+        lay.slider_pct,
+    )
+    if next_pct_int != cur_pct_int {
+        draft.cfg.retrieval_percentage = sanitize_retrieval_pct(next_pct_int.to_f64() / 100.0f64)
+        draft.max_xp_focused = false
+    }
+
+    // Rows 2..4: square beveled toggles.
+    let lbl_orbs: str = tr("config.xptome.retrieve_xp_orbs", "Retrieve as XP Orbs")
+    let lbl_next: str = tr("config.xptome.retrieve_until_next_level", "Retrieve Until Next Level")
+    let lbl_prev: str = tr("config.xptome.store_until_previous_level", "Store Until Previous Level")
+
+    let pad2: marrow.Rect = marrow.rect(lay.row_orbs.x + 4.0f32, lay.row_orbs.y, lay.row_orbs.w - 8.0f32, lay.row_orbs.h)
+    let pad3: marrow.Rect = marrow.rect(lay.row_next.x + 4.0f32, lay.row_next.y, lay.row_next.w - 8.0f32, lay.row_next.h)
+    let pad4: marrow.Rect = marrow.rect(lay.row_prev.x + 4.0f32, lay.row_prev.y, lay.row_prev.w - 8.0f32, lay.row_prev.h)
+
+    let prev_orbs: bool = draft.cfg.retrieve_xp_orbs
+    let prev_next: bool = draft.cfg.retrieve_until_next_level
+    let prev_prev: bool = draft.cfg.store_until_previous_level
+    draft.cfg.retrieve_xp_orbs = kit_vanilla.mc_toggle_sdk(th, "xpt.cfg.orbs", lbl_orbs, prev_orbs, pad2)
+    draft.cfg.retrieve_until_next_level = kit_vanilla.mc_toggle_sdk(th, "xpt.cfg.next", lbl_next, prev_next, pad3)
+    draft.cfg.store_until_previous_level = kit_vanilla.mc_toggle_sdk(th, "xpt.cfg.prev", lbl_prev, prev_prev, pad4)
+    if draft.cfg.retrieve_xp_orbs != prev_orbs
+        || draft.cfg.retrieve_until_next_level != prev_next
+        || draft.cfg.store_until_previous_level != prev_prev
+    {
+        draft.max_xp_focused = false
+    }
+
+    // Footer: Reset, Cancel, Done.
+    let action: ConfigScreenAction = .None
+    let def: Config = config_default()
+    let can_reset: bool = !config_eq(draft.cfg, def) || !draft.max_xp_valid
+    if kit_vanilla.mc_button_sdk(th, "xpt.cfg.reset", "Reset", can_reset, lay.btn_reset) {
+        draft.cfg = def
+        sync_max_xp_text(mut draft)
+        draft.max_xp_focused = false
+    }
+    if kit_vanilla.mc_button_sdk(th, "xpt.cfg.cancel", "Cancel", true, lay.btn_cancel) {
+        draft.max_xp_focused = false
+        action = .CancelAndClose
+    }
+    if kit_vanilla.mc_button_sdk(th, "xpt.cfg.done", "Done", draft.max_xp_valid, lay.btn_done) {
+        draft.max_xp_focused = false
+        action = .SaveAndClose
+    }
+
+    // Hover tooltips drawn last on the topmost layer.
+    if marrow.Ui.hit_test(lay.row_max_xp) {
+        let tip: str = tr(
+            "config.xptome.max_xp.tooltip",
+            "Maximum XP points an XP Tome can hold (1 to 2147483647). Default 1395 is 30 levels.",
+        )
+        let lines: Vec<str> = wrap_tooltip_text(tip, 40u64)
+        kit_vanilla.mc_tooltip_themed_sdk(th, "xpt.cfg.tip", lbl_max, lines.view_of())
+    } else if marrow.Ui.hit_test(lay.row_pct) {
+        let tip: str = tr(
+            "config.xptome.retrieval_percentage.tooltip",
+            "Percentage of stored XP returned when retrieving from the tome.",
+        )
+        let lines: Vec<str> = wrap_tooltip_text(tip, 40u64)
+        kit_vanilla.mc_tooltip_themed_sdk(th, "xpt.cfg.tip", lbl_pct, lines.view_of())
+    } else if marrow.Ui.hit_test(lay.row_orbs) {
+        let tip: str = tr(
+            "config.xptome.retrieve_xp_orbs.tooltip",
+            "Spawn retrieved XP as orbs (useful for Mending). Pending Marrow spawn_xp_orb support.",
+        )
+        let lines: Vec<str> = wrap_tooltip_text(tip, 40u64)
+        kit_vanilla.mc_tooltip_themed_sdk(th, "xpt.cfg.tip", lbl_orbs, lines.view_of())
+    } else if marrow.Ui.hit_test(lay.row_next) {
+        let tip: str = tr(
+            "config.xptome.retrieve_until_next_level.tooltip",
+            "Retrieve only enough XP at a time to reach your next level.",
+        )
+        let lines: Vec<str> = wrap_tooltip_text(tip, 40u64)
+        kit_vanilla.mc_tooltip_themed_sdk(th, "xpt.cfg.tip", lbl_next, lines.view_of())
+    } else if marrow.Ui.hit_test(lay.row_prev) {
+        let tip: str = tr(
+            "config.xptome.store_until_previous_level.tooltip",
+            "Store only enough XP at a time to reach your previous level.",
+        )
+        let lines: Vec<str> = wrap_tooltip_text(tip, 40u64)
+        kit_vanilla.mc_tooltip_themed_sdk(th, "xpt.cfg.tip", lbl_prev, lines.view_of())
+    }
+
+    action
+}

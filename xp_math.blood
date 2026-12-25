@@ -1,0 +1,551 @@
+namespace xptome
+
+// Pure, zero-allocation, overflow-safe Minecraft XP math and XP Tome transfer
+// planner matching upstream `EnchantmentUtils` and `XPTomeItem` (v2.5.2).
+//
+// All intermediate totals are computed in `i64` so `max_xp = Integer.MAX_VALUE`
+// and high player levels never wrap or overflow `i32`.
+
+/// Highest Minecraft XP level whose cumulative starting XP fits in signed `i32`
+/// (`xp_for_level(21863) = 2_147_395_566 <= 2_147_483_647 < xp_for_level(21864)`).
+pub const MAX_I32_XP_LEVEL: i32 = 21_863i32
+
+/// Upper bound used for saturating `i64` `xp_for_level` calculations without overflow.
+priv const MAX_SAFE_I64_LEVEL: i64 = 1_000_000_000i64
+
+/// Maximum signed 32-bit integer as `i64`.
+priv const I32_MAX_I64: i64 = 2_147_483_647i64
+
+/// Resolved per-stack XP Tome settings after applying `Config` defaults to overrides.
+@derive(Copy)
+pub struct EffectiveTome {
+    /// Current stored XP points (`0..=MAX_XP_LIMIT`).
+    pub stored_xp: i32
+    /// Maximum XP capacity (`1..=MAX_XP_LIMIT`).
+    pub max_xp: i32
+    /// Fraction of removed XP returned to the player (`0.0..=1.0`, finite).
+    pub retrieval_percentage: f64
+    /// Whether retrieval spawns XP orbs instead of adding XP directly.
+    pub retrieve_xp_orbs: bool
+    /// Whether retrieval removes only enough XP to reach the next level.
+    pub retrieve_until_next_level: bool
+    /// Whether storing transfers only enough XP to reach the previous level.
+    pub store_until_previous_level: bool
+}
+
+/// Planned outcome of a single `XPTomeItem.use` invocation.
+@derive(Copy, Eq)
+pub enum TomeAction {
+    /// No-op; interaction passes through without cancelling or mutating state.
+    Pass
+    /// Store `amount` XP from the player into the tome.
+    Store {
+        /// Positive XP points removed from the player and added to the tome.
+        pub amount: i32
+        /// Resulting `stored_xp` on the tome.
+        pub new_stored: i32
+        /// Resulting player total XP.
+        pub new_player_xp: i32
+    }
+    /// Remove `removed` XP from the tome and grant `given` XP directly to the player.
+    RetrieveDirect {
+        /// XP points deducted from the tome (`>= given`).
+        pub removed: i32
+        /// XP points added to the player (`0 <= given <= removed`).
+        pub given: i32
+        /// Resulting `stored_xp` on the tome.
+        pub new_stored: i32
+        /// Resulting player total XP.
+        pub new_player_xp: i32
+        /// Resulting player XP level (used for `PLAYER_LEVELUP` volume scaling).
+        pub new_player_level: i32
+    }
+    /// Remove `removed` XP from the tome and spawn `given` XP as experience orb(s).
+    RetrieveOrbs {
+        /// XP points deducted from the tome (`>= given`).
+        pub removed: i32
+        /// XP points to spawn as orb(s) (`0 <= given <= removed`).
+        pub given: i32
+        /// Resulting `stored_xp` on the tome.
+        pub new_stored: i32
+    }
+}
+
+/// Returns the XP points required to advance from `level` to `level + 1`
+/// (matches vanilla `Player.getXpNeededForNextLevel` and `EnchantmentUtils.xpBarCap`).
+@budget(max_heap_allocs: 0)
+pub fn xp_bar_cap(level: i32) -> i64 {
+    if level <= 0i32 {
+        return 7i64
+    }
+    let lv: i64 = level.to_i64()
+    if lv >= 30i64 {
+        112i64 + (lv - 30i64) * 9i64
+    } else if lv >= 15i64 {
+        37i64 + (lv - 15i64) * 5i64
+    } else {
+        7i64 + lv * 2i64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn arith_sum_i64(n: i64, a0: i64, d: i64) -> i64 {
+    // n * (2 * a0 + (n - 1) * d) / 2, dividing the even factor first to avoid intermediate overflow.
+    let term: i64 = 2i64 * a0 + (n - 1i64) * d
+    if (n & 1i64) == 0i64 {
+        (n / 2i64) * term
+    } else {
+        n * (term / 2i64)
+    }
+}
+
+/// Returns the exact cumulative XP needed to reach the start of `level` from level `0`.
+/// Clamps `level <= 0` to `0` and saturates absurdly large levels at `std.i64.MAX`.
+@budget(max_heap_allocs: 0)
+pub fn xp_for_level(level: i32) -> i64 {
+    if level <= 0i32 {
+        return 0i64
+    }
+    let lv: i64 = level.to_i64()
+    if lv > MAX_SAFE_I64_LEVEL {
+        return std.i64.MAX
+    }
+    if lv <= 15i64 {
+        return arith_sum_i64(lv, 7i64, 2i64)
+    }
+    if lv <= 30i64 {
+        return 315i64 + arith_sum_i64(lv - 15i64, 37i64, 5i64)
+    }
+    1395i64 + arith_sum_i64(lv - 30i64, 112i64, 9i64)
+}
+
+/// Returns the highest level `L` in `0..=MAX_I32_XP_LEVEL` with `xp_for_level(L) <= target_xp`
+/// (clamping negative inputs to `0` and inputs above `i32::MAX` to `MAX_I32_XP_LEVEL`).
+/// Runs in `O(log L)` (at most 15 iterations) with zero allocations.
+@budget(max_heap_allocs: 0)
+pub fn level_for_xp(target_xp: i64) -> i32 {
+    if target_xp <= 0i64 {
+        return 0i32
+    }
+    let t: i64 = if target_xp > I32_MAX_I64 { I32_MAX_I64 } else { target_xp }
+    let lo: i32 = 0i32
+    let hi: i32 = MAX_I32_XP_LEVEL
+    while lo < hi {
+        let mid: i32 = lo + (hi - lo + 1i32) / 2i32
+        if xp_for_level(mid) <= t {
+            lo = mid
+        } else {
+            hi = mid - 1i32
+        }
+    }
+    lo
+}
+
+/// Computes `(level, progress)` from a non-negative `i32` total XP count.
+@budget(max_heap_allocs: 0)
+pub fn level_progress_for_xp(total_xp: i32) -> (i32, f32) {
+    if total_xp <= 0i32 {
+        return (0i32, 0.0f32)
+    }
+    let t: i64 = total_xp.to_i64()
+    let lvl: i32 = level_for_xp(t)
+    let rem: i64 = t - xp_for_level(lvl)
+    let cap: i64 = xp_bar_cap(lvl)
+    if rem <= 0i64 || cap <= 0i64 {
+        return (lvl, 0.0f32)
+    }
+    (lvl, (rem.to_f64() / cap.to_f64()).to_f32())
+}
+
+/// Computes a player's true current XP points from `(experienceLevel, experienceProgress)`,
+/// ignoring vanilla's drifting `Player.totalExperience` (which is not decremented by
+/// enchanting tables or anvils).
+///
+/// Rounds `progress * xp_bar_cap(level)` to the nearest integer in `f64` so every exact
+/// `f32(rem / cap)` across `0..=MAX_I32_XP_LEVEL` (where `cap <= 196_609 << 2^24`) recovers
+/// `rem` without the 1-XP truncation loss of `(int)(f32 * cap)`. Non-finite progress is
+/// treated as `0.0`, progress is clamped to `[0.0, 1.0]`, and the result is clamped to
+/// `[0, MAX_XP_LIMIT]`.
+@budget(max_heap_allocs: 0)
+pub fn player_xp_from_level_progress(level: i32, progress: f32) -> i32 {
+    if level < 0i32 {
+        return 0i32
+    }
+    if level > MAX_I32_XP_LEVEL {
+        return MAX_XP_LIMIT
+    }
+    let base: i64 = xp_for_level(level)
+    let p: f64 = if !std.f32.is_finite(progress) || progress <= 0.0f32 {
+        0.0f64
+    } else if progress >= 1.0f32 {
+        1.0f64
+    } else {
+        progress.to_f64()
+    }
+    let cap: i64 = xp_bar_cap(level)
+    let frac: f64 = std.f64.floor(p * cap.to_f64() + 0.5f64)
+    let rem: i64 = if frac <= 0.0f64 {
+        0i64
+    } else if frac >= cap.to_f64() {
+        cap
+    } else {
+        frac.to_i64()
+    }
+    let total: i64 = base + rem
+    if total >= I32_MAX_I64 {
+        MAX_XP_LIMIT
+    } else {
+        total.to_i32()
+    }
+}
+
+/// Computes `(actually_added, new_stored)` when adding `amount` XP to a tome
+/// holding `stored` with capacity `max_xp`, without `i32` overflow.
+@budget(max_heap_allocs: 0)
+pub fn add_xp_clamped(stored: i32, max_xp: i32, amount: i32) -> (i32, i32) {
+    let s: i32 = if stored < 0i32 { 0i32 } else { stored }
+    let m: i32 = if max_xp < MIN_MAX_XP { MIN_MAX_XP } else { max_xp }
+    if amount <= 0i32 || s >= m {
+        return (0i32, s)
+    }
+    let room: i32 = m - s
+    if amount <= room {
+        (amount, s + amount)
+    } else {
+        (room, m)
+    }
+}
+
+/// Computes `(actually_removed, new_stored)` when removing `amount` XP from a tome
+/// holding `stored`, without underflow.
+@budget(max_heap_allocs: 0)
+pub fn remove_xp_clamped(stored: i32, amount: i32) -> (i32, i32) {
+    let s: i32 = if stored < 0i32 { 0i32 } else { stored }
+    if amount <= 0i32 || s <= 0i32 {
+        return (0i32, s)
+    }
+    if s >= amount {
+        (amount, s - amount)
+    } else {
+        (s, 0i32)
+    }
+}
+
+/// Sanitizes a retrieval percentage into a finite value in `[0.0, 1.0]` (non-finite -> `1.0`).
+@budget(max_heap_allocs: 0)
+pub fn sanitize_retrieval_pct(pct: f64) -> f64 {
+    if !std.f64.is_finite(pct) {
+        1.0f64
+    } else if pct <= 0.0f64 {
+        0.0f64
+    } else if pct >= 1.0f64 {
+        1.0f64
+    } else {
+        pct
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ceil_mul_clamped(amount: i32, pct: f64) -> i32 {
+    if amount <= 0i32 || pct <= 0.0f64 {
+        return 0i32
+    }
+    if pct >= 1.0f64 {
+        return amount
+    }
+    let raw: f64 = std.f64.ceil(amount.to_f64() * pct)
+    if !std.f64.is_finite(raw) || raw <= 0.0f64 {
+        0i32
+    } else if raw >= amount.to_f64() {
+        amount
+    } else {
+        raw.to_i32()
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn floor_mul_clamped(amount: i32, pct: f64) -> i32 {
+    if amount <= 0i32 || pct <= 0.0f64 {
+        return 0i32
+    }
+    if pct >= 1.0f64 {
+        return amount
+    }
+    let raw: f64 = std.f64.floor(amount.to_f64() * pct)
+    if !std.f64.is_finite(raw) || raw <= 0.0f64 {
+        0i32
+    } else if raw >= amount.to_f64() {
+        amount
+    } else {
+        raw.to_i32()
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn floor_div_clamped(want: i32, pct: f64, cap: i32) -> i32 {
+    if want <= 0i32 || pct <= 0.0f64 || cap <= 0i32 {
+        return 0i32
+    }
+    if pct >= 1.0f64 {
+        return if want < cap { want } else { cap }
+    }
+    let raw: f64 = std.f64.floor(want.to_f64() / pct)
+    if !std.f64.is_finite(raw) || raw >= cap.to_f64() {
+        cap
+    } else if raw <= 0.0f64 {
+        0i32
+    } else {
+        raw.to_i32()
+    }
+}
+
+/// Plans a single `XPTomeItem.use` action with strict conservation (`player_xp + stored_xp`
+/// never increases) and zero `i32` overflow.
+///
+/// Matches upstream `XPTomeItem.use` with three safety guards:
+/// 1. `add_xp_clamped` and `floor_div_clamped` prevent `i32` overflow for `max_xp = i32::MAX`
+///    and tiny `retrieval_percentage` values.
+/// 2. When `retrieve_until_next_level` drains the tome before reaching `xp_to_retrieve`,
+///    the retrieval percentage is applied to `actually_removed` (closing the upstream
+///    `actuallyRemoved < xpForPlayer` partial-drain tax bypass).
+/// 3. Direct retrieval when `player_xp + given > i32::MAX` caps the withdrawal to the
+///    player's remaining headroom so stored XP is never silently voided.
+@budget(max_heap_allocs: 0)
+pub fn plan_tome_use(
+    tome: EffectiveTome,
+    stack_count: i64,
+    sneaking: bool,
+    player_level: i32,
+    player_progress: f32,
+) -> TomeAction {
+    if stack_count != 1i64 {
+        return .Pass
+    }
+    let stored: i32 = if tome.stored_xp < 0i32 { 0i32 } else { tome.stored_xp }
+    let max_xp: i32 = if tome.max_xp < MIN_MAX_XP { MIN_MAX_XP } else { tome.max_xp }
+    let pct: f64 = sanitize_retrieval_pct(tome.retrieval_percentage)
+    let player_xp: i32 = player_xp_from_level_progress(player_level, player_progress)
+    let eff_level: i32 = level_for_xp(player_xp.to_i64())
+
+    if sneaking && stored < max_xp {
+        let xp_to_store: i32 = if tome.store_until_previous_level {
+            let cur_base: i64 = xp_for_level(eff_level)
+            let into_level: i64 = player_xp.to_i64() - cur_base
+            if into_level > 0i64 {
+                into_level.to_i32()
+            } else if eff_level > 0i32 {
+                (cur_base - xp_for_level(eff_level - 1i32)).to_i32()
+            } else {
+                0i32
+            }
+        } else {
+            player_xp
+        }
+        if xp_to_store <= 0i32 {
+            return .Pass
+        }
+        let (added, new_stored): (i32, i32) = add_xp_clamped(stored, max_xp, xp_to_store)
+        if added <= 0i32 {
+            return .Pass
+        }
+        return .Store {
+            amount: added
+            new_stored: new_stored
+            new_player_xp: player_xp - added
+        }
+    }
+
+    if !sneaking && stored > 0i32 {
+        let headroom: i32 = if tome.retrieve_xp_orbs { MAX_XP_LIMIT } else { MAX_XP_LIMIT - player_xp }
+        let removed: i32 = 0i32
+        let given: i32 = 0i32
+        let new_stored: i32 = stored
+
+        if tome.retrieve_until_next_level {
+            let next_base: i64 = xp_for_level(eff_level + 1i32)
+            let need_i64: i64 = next_base - player_xp.to_i64()
+            let want_i64: i64 = if need_i64 > headroom.to_i64() { headroom.to_i64() } else { need_i64 }
+            if want_i64 <= 0i64 {
+                return .Pass
+            }
+            let want: i32 = want_i64.to_i32()
+            if pct == 0.0f64 {
+                // Matches upstream: `xpToRetrieve = 0`, `actuallyRemoved = 0`, `xpForPlayer = 0`.
+                removed = 0i32
+                given = 0i32
+                new_stored = stored
+            } else {
+                let needed_raw: f64 = std.f64.floor(want.to_f64() / pct)
+                let short: bool = !std.f64.is_finite(needed_raw) || needed_raw > stored.to_f64()
+                let to_remove: i32 = floor_div_clamped(want, pct, stored)
+                let (act_rem, ns): (i32, i32) = remove_xp_clamped(stored, to_remove)
+                removed = act_rem
+                new_stored = ns
+                if short || act_rem < want {
+                    given = floor_mul_clamped(act_rem, pct)
+                } else {
+                    given = want
+                }
+                if given > removed {
+                    given = removed
+                }
+            }
+        } else {
+            let full_give: i32 = ceil_mul_clamped(stored, pct)
+            if !tome.retrieve_xp_orbs && full_give > headroom {
+                if headroom <= 0i32 {
+                    return .Pass
+                }
+                let to_remove: i32 = floor_div_clamped(headroom, pct, stored)
+                let (act_rem, ns): (i32, i32) = remove_xp_clamped(stored, to_remove)
+                removed = act_rem
+                new_stored = ns
+                given = if act_rem < headroom { floor_mul_clamped(act_rem, pct) } else { headroom }
+                if given > removed {
+                    given = removed
+                }
+            } else {
+                removed = stored
+                given = full_give
+                new_stored = 0i32
+            }
+        }
+
+        if tome.retrieve_xp_orbs {
+            return .RetrieveOrbs {
+                removed: removed
+                given: given
+                new_stored: new_stored
+            }
+        }
+        let new_pxp: i32 = player_xp + given
+        let new_lvl: i32 = level_for_xp(new_pxp.to_i64())
+        return .RetrieveDirect {
+            removed: removed
+            given: given
+            new_stored: new_stored
+            new_player_xp: new_pxp
+            new_player_level: new_lvl
+        }
+    }
+
+    .Pass
+}
+
+/// Computes stored XP for the deprecated legacy `xpbook:xp_book` item
+/// (`OLD_MAX_STORAGE - damage`, clamped to `0..=OLD_MAX_STORAGE`).
+@budget(max_heap_allocs: 0)
+pub fn old_book_stored_xp(damage: u32) -> i32 {
+    if damage >= OLD_MAX_STORAGE.to_u32() {
+        0i32
+    } else {
+        OLD_MAX_STORAGE - damage.to_i32()
+    }
+}
+
+/// Returns whether the XP Tome fill bar is visible (always `true`, matching upstream `isBarVisible`).
+@budget(max_heap_allocs: 0)
+pub fn bar_visible() -> bool {
+    true
+}
+
+/// Computes the XP Tome fill bar width in `0..=13` GUI pixels (`XPTomeItem.getBarWidth`),
+/// clamping the upper bound to `MAX_BAR_WIDTH` if `stored_xp > max_xp` after lowering config.
+@budget(max_heap_allocs: 0)
+pub fn bar_width(stored_xp: i32, max_xp: i32) -> i32 {
+    if stored_xp <= 0i32 || max_xp <= 0i32 {
+        return 0i32
+    }
+    if stored_xp >= max_xp {
+        return MAX_BAR_WIDTH
+    }
+    let ratio: f64 = stored_xp.to_f64() / max_xp.to_f64()
+    let w: i32 = std.f64.floor(MAX_BAR_WIDTH.to_f64() * ratio).to_i32()
+    if w < 0i32 {
+        0i32
+    } else if w > MAX_BAR_WIDTH {
+        MAX_BAR_WIDTH
+    } else {
+        w
+    }
+}
+
+/// Computes the 24-bit `0x00RRGGBB` fill bar color matching `Mth.hsvToRgb(f / 3.0F, 1.0F, 1.0F)`
+/// for `f = clamp(stored_xp / max_xp, 0.0, 1.0)` (red at 0%, yellow at 50%, green at 100%).
+@budget(max_heap_allocs: 0)
+pub fn bar_color_rgb(stored_xp: i32, max_xp: i32) -> u32 {
+    let f: f32 = if stored_xp <= 0i32 || max_xp <= 0i32 {
+        0.0f32
+    } else if stored_xp >= max_xp {
+        1.0f32
+    } else {
+        (stored_xp.to_f64() / max_xp.to_f64()).to_f32()
+    }
+    // Hue `h = f / 3.0` lies in `[0.0, 1/3]`, so `h * 6.0 = f * 2.0` spans sectors 0..2.
+    let h6: f32 = f * 2.0f32
+    let r: f32 = 0.0f32
+    let g: f32 = 0.0f32
+    if h6 < 1.0f32 {
+        r = 1.0f32
+        g = h6
+    } else if h6 < 2.0f32 {
+        r = 2.0f32 - h6
+        g = 1.0f32
+    } else {
+        r = 0.0f32
+        g = 1.0f32
+    }
+    let ri: u32 = std.f32.floor(r * 255.0f32).to_u32()
+    let gi: u32 = std.f32.floor(g * 255.0f32).to_u32()
+    let rc: u32 = if ri > 255u32 { 255u32 } else { ri }
+    let gc: u32 = if gi > 255u32 { 255u32 } else { gi }
+    (rc << 16u32) | (gc << 8u32)
+}
+
+/// Returns whether an XP Tome with `stored_xp` renders the enchantment glint (`XPTomeItem.isFoil`).
+@budget(max_heap_allocs: 0)
+pub fn is_foil(stored_xp: i32) -> bool {
+    stored_xp > 0i32
+}
+
+/// Computes the store sound pitch `(r1 - r2) * 0.35 + 0.9` for two uniform samples in `[0, 1)`.
+@budget(max_heap_allocs: 0)
+pub fn store_sound_pitch(r1: f32, r2: f32) -> f32 {
+    let a: f32 = if std.f32.is_finite(r1) && r1 >= 0.0f32 && r1 <= 1.0f32 { r1 } else { 0.5f32 }
+    let b: f32 = if std.f32.is_finite(r2) && r2 >= 0.0f32 && r2 <= 1.0f32 { r2 } else { 0.5f32 }
+    (a - b) * 0.35f32 + 0.9f32
+}
+
+/// Computes the direct-retrieve `PLAYER_LEVELUP` volume `min(1.0, level / 30.0) * 0.75`.
+@budget(max_heap_allocs: 0)
+pub fn retrieve_sound_volume(level_after: i32) -> f32 {
+    if level_after <= 0i32 {
+        0.0f32
+    } else if level_after > 30i32 {
+        0.75f32
+    } else {
+        (level_after.to_f32() / 30.0f32) * 0.75f32
+    }
+}
+
+/// Advances a SplitMix64 PRNG state and returns a uniform `f32` in `[0.0, 1.0)`.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn next_rand_f32(mut state: u64) -> f32 {
+    state = state + 0x9E37_79B9_7F4A_7C15u64
+    let z: u64 = state
+    z = (z ^ (z >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    z = z ^ (z >> 31u64)
+    let top24: u32 = (z >> 40u64).to_u32()
+    top24.to_f32() / 16_777_216.0f32
+}
+
+/// Returns the block-center sound position matching `Level.playSound(null, BlockPos, ...)`.
+@budget(max_heap_allocs: 0)
+pub fn block_pos_center(pos: marrow.Vec3d) -> marrow.Vec3d {
+    let x: f64 = if std.f64.is_finite(pos.x) { std.f64.floor(pos.x) + 0.5f64 } else { 0.5f64 }
+    let y: f64 = if std.f64.is_finite(pos.y) { std.f64.floor(pos.y) + 0.5f64 } else { 64.5f64 }
+    let z: f64 = if std.f64.is_finite(pos.z) { std.f64.floor(pos.z) + 0.5f64 } else { 0.5f64 }
+    marrow.Vec3d { x: x, y: y, z: z }
+}

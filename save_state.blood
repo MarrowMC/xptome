@@ -1,0 +1,132 @@
+namespace xptome
+
+// Fail-closed persistence for Blood-range interned `MCP1` component patches
+// (`XPTM0001`) so XP Tome `meta_id`s stay known across save/reload and
+// re-publish cleanly into `ComponentInternBridge`.
+// Never persists transient UI state (open screens, focus, draft config).
+
+/// `marrow.Save` blob key for the interned `MCP1` component table (`"XPTM0001"`).
+pub const SAVE_KEY_META: u64 = 0x3130_3030_4D54_5058u64
+
+/// Little-endian magic word `"XPTM"`.
+pub const SAVE_META_MAGIC: u32 = 0x4D54_5058u32
+
+/// Save blob format version.
+pub const SAVE_META_VERSION: u32 = 1u32
+
+/// Fixed header byte length: `magic(4) + version(4) + count(4) + reserved(4) + xxh64(8) = 24`.
+pub const SAVE_META_HEADER_BYTES: u64 = 24u64
+
+/// Maximum entries accepted in one `XPTM0001` blob.
+pub const SAVE_META_MAX_ENTRIES: u32 = 4_096u32
+
+/// Maximum total byte length of one `XPTM0001` blob (kept well below single-reply vtable cap).
+pub const SAVE_META_MAX_BYTES: u64 = 512u64 * 1024u64
+
+/// Outcome of loading the persisted `XPTM0001` table.
+@derive(Copy, Eq)
+pub enum MetaLoadStatus {
+    /// Loaded and verified `count` entries.
+    Loaded {
+        /// Number of verified Blood-range `MCP1` entries restored.
+        pub count: u32
+    }
+    /// No save blob exists yet.
+    Absent
+    /// Save blob was truncated, corrupt, or exceeded limits (rejected cleanly).
+    Failed
+}
+
+/// Encodes all Blood-range entries in `meta` into a checksummed `XPTM0001` blob.
+pub fn encode_meta_blob(meta: component.ComponentInternTable) -> Vec<u8> {
+    let ids: Vec<u32> = meta.iter_ids_sorted()
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    let count: u32 = 0u32
+    let i: u64 = 0u64
+    while i < ids.len() && count < SAVE_META_MAX_ENTRIES {
+        let id: u32 = ids[i]
+        if id >= component.BLOOD_META_ID_MIN && id <= component.BLOOD_META_ID_MAX {
+            if meta.lookup_by_id(id) is .Some(raw) {
+                if raw.len() > 0u64
+                    && raw.len() <= marrow.CMD_COMPONENT_INTERN_MAX_BYTES
+                    && SAVE_META_HEADER_BYTES + body.len() + 8u64 + raw.len() <= SAVE_META_MAX_BYTES
+                {
+                    body.push_u32_le(id)
+                    body.push_u32_le(raw.len().to_u32())
+                    body.push_bytes(raw)
+                    count += 1u32
+                }
+            }
+        }
+        i += 1u64
+    }
+    let body_vec: Vec<u8> = std.bytes.Bytes.into_vec(move body)
+    let digest: u64 = std.hash.xxh64(body_vec.view_of(), 0u64)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(SAVE_META_HEADER_BYTES + body_vec.len())
+    out.push_u32_le(SAVE_META_MAGIC)
+    out.push_u32_le(SAVE_META_VERSION)
+    out.push_u32_le(count)
+    out.push_u32_le(0u32)
+    out.push_u64_le(digest)
+    out.push_bytes(body_vec.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Strictly decodes an `XPTM0001` blob into a fresh Blood-range `ComponentInternTable`.
+/// Fails closed (`.None`) on bad magic/version/reserved, checksum mismatch, truncation,
+/// trailing bytes, duplicate or out-of-range IDs, or non-canonical `MCP1` payloads.
+pub fn decode_meta_blob(raw: [u8]) -> Option<component.ComponentInternTable> {
+    if raw.len() < SAVE_META_HEADER_BYTES || raw.len() > SAVE_META_MAX_BYTES {
+        return .None
+    }
+    if wire.get_u32_le(raw, 0u64) != SAVE_META_MAGIC {
+        return .None
+    }
+    if wire.get_u32_le(raw, 4u64) != SAVE_META_VERSION {
+        return .None
+    }
+    let count: u32 = wire.get_u32_le(raw, 8u64)
+    let reserved: u32 = wire.get_u32_le(raw, 12u64)
+    if reserved != 0u32 || count > SAVE_META_MAX_ENTRIES {
+        return .None
+    }
+    let want_digest: u64 = wire.get_u64_le(raw, 16u64)
+    let body: [u8] = raw[SAVE_META_HEADER_BYTES..raw.len()]
+    if std.hash.xxh64(body, 0u64) != want_digest {
+        return .None
+    }
+
+    let table: component.ComponentInternTable = component.ComponentInternTable.new_blood_range()
+    let off: u64 = 0u64
+    let i: u32 = 0u32
+    while i < count {
+        if body.len() - off < 8u64 {
+            return .None
+        }
+        let id: u32 = wire.get_u32_le(body, off)
+        let plen: u64 = wire.get_u32_le(body, off + 4u64).to_u64()
+        off += 8u64
+        if id < component.BLOOD_META_ID_MIN || id > component.BLOOD_META_ID_MAX {
+            return .None
+        }
+        if plen == 0u64 || plen > marrow.CMD_COMPONENT_INTERN_MAX_BYTES || body.len() - off < plen {
+            return .None
+        }
+        if table.contains(id) {
+            return .None
+        }
+        let payload: [u8] = body[off..(off + plen)]
+        if !component.is_valid_canonical_patch(payload) || component.is_empty_canonical_patch(payload) {
+            return .None
+        }
+        if !table.insert_with_id(id, payload) {
+            return .None
+        }
+        off += plen
+        i += 1u32
+    }
+    if off != body.len() {
+        return .None
+    }
+    .Some(move table)
+}

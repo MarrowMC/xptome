@@ -1,0 +1,257 @@
+namespace xptome
+
+// Bounded, fail-closed `/xptome` command parser and server-side evaluator.
+//
+// Subcommands:
+//   /xptome                 -> status (any player)
+//   /xptome status          -> print active config values (any player)
+//   /xptome help            -> print usage (any player)
+//   /xptome config          -> open native client-side config screen
+//   /xptome get <key>       -> read one config field (any player)
+//   /xptome set <key> <val> -> update and persist one field (perm_level >= 2)
+//   /xptome reset           -> reset all fields to defaults (perm_level >= 2)
+//   /xptome reload          -> reload config/xptome.bcfg (perm_level >= 2)
+
+/// Minimum operator permission level required for config-mutating subcommands.
+pub const CMD_ADMIN_PERM_LEVEL: u32 = 2u32
+
+/// Maximum accepted command text byte length.
+pub const CMD_MAX_BYTES: u64 = 256u64
+
+/// Parsed `/xptome` command.
+pub enum ParsedCommand {
+    /// Not an `/xptome` command.
+    NotOurs
+    /// Open the local config screen (handled on client).
+    OpenConfig
+    /// Display current config summary.
+    Status
+    /// Display command usage.
+    Help
+    /// Query one config key.
+    Get {
+        /// Config key name.
+        pub key: str
+    }
+    /// Set one config key to a raw value string.
+    Set {
+        /// Config key name.
+        pub key: str
+        /// Raw value token.
+        pub value: str
+    }
+    /// Reset config to upstream defaults.
+    Reset
+    /// Reload config from `config/xptome.bcfg`.
+    Reload
+    /// Recognized `/xptome` prefix with invalid syntax or oversized input.
+    Invalid {
+        /// Human-readable error message.
+        pub reason: str
+    }
+}
+
+/// Outcome of evaluating a server-side `/xptome` command.
+pub struct CommandResult {
+    /// Whether the command belonged to `xptome` and should be cancelled from vanilla dispatch.
+    pub handled: bool
+    /// Whether `cfg` was mutated and should be saved and broadcast.
+    pub changed: bool
+    /// Whether the caller should reload `config/xptome.bcfg` and broadcast.
+    pub reload_requested: bool
+    /// Whether the command was rejected (permission or validation error).
+    pub denied: bool
+    /// Status or error line to log/report.
+    pub message: str
+}
+
+/// Returns `true` when `text` (without leading `/`) begins with the `xptome` root token.
+@budget(max_heap_allocs: 0)
+pub fn starts_with_xptome_command(text: str) -> bool {
+    let lo: u64 = 0u64
+    let n: u64 = text.len()
+    while lo < n && (text.byte(lo) == 32u8 || text.byte(lo) == 9u8) {
+        lo += 1u64
+    }
+    if lo < n && text.byte(lo) == 47u8 {
+        lo += 1u64
+    }
+    if n - lo < 6u64 {
+        return false
+    }
+    let head: str = "xptome"
+    let i: u64 = 0u64
+    while i < 6u64 {
+        let b: u8 = text.byte(lo + i)
+        let lb: u8 = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        if lb != head.byte(i) {
+            return false
+        }
+        i += 1u64
+    }
+    if n - lo == 6u64 {
+        return true
+    }
+    let next: u8 = text.byte(lo + 6u64)
+    next == 32u8 || next == 9u8
+}
+
+priv fn split_ascii_tokens(text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let parts: Vec<str> = text.split(" ")
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let t: str = parts[i].trim()
+        if !t.is_empty() {
+            out.push(move t)
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Parses raw command text (with or without a leading `/`) into a `ParsedCommand`.
+pub fn parse_command(text: str) -> ParsedCommand {
+    if !starts_with_xptome_command(text) {
+        return .NotOurs
+    }
+    if text.len() > CMD_MAX_BYTES {
+        return .Invalid { reason: "xptome: command too long (max 256 bytes)" }
+    }
+    let toks: Vec<str> = split_ascii_tokens(text)
+    if toks.len() <= 1u64 {
+        return .Status
+    }
+    let sub: str = toks[1u64].clone()
+    if eq_ascii_trimmed_ci(sub, "config") {
+        if toks.len() != 2u64 {
+            return .Invalid { reason: "xptome: usage: /xptome config" }
+        }
+        return .OpenConfig
+    }
+    if eq_ascii_trimmed_ci(sub, "status") {
+        if toks.len() != 2u64 {
+            return .Invalid { reason: "xptome: usage: /xptome status" }
+        }
+        return .Status
+    }
+    if eq_ascii_trimmed_ci(sub, "help") {
+        return .Help
+    }
+    if eq_ascii_trimmed_ci(sub, "get") {
+        if toks.len() != 3u64 {
+            return .Invalid { reason: "xptome: usage: /xptome get <key>" }
+        }
+        return .Get { key: toks[2u64].clone() }
+    }
+    if eq_ascii_trimmed_ci(sub, "set") {
+        if toks.len() != 4u64 {
+            return .Invalid { reason: "xptome: usage: /xptome set <key> <value>" }
+        }
+        return .Set { key: toks[2u64].clone(), value: toks[3u64].clone() }
+    }
+    if eq_ascii_trimmed_ci(sub, "reset") {
+        if toks.len() != 2u64 {
+            return .Invalid { reason: "xptome: usage: /xptome reset" }
+        }
+        return .Reset
+    }
+    if eq_ascii_trimmed_ci(sub, "reload") {
+        if toks.len() != 2u64 {
+            return .Invalid { reason: "xptome: usage: /xptome reload" }
+        }
+        return .Reload
+    }
+    .Invalid { reason: "xptome: unknown subcommand '$sub' (try /xptome help)" }
+}
+
+/// Formats a concise one-line summary of `cfg`.
+pub fn format_config_status(cfg: Config) -> str {
+    let pct: str = format_retrieval_percentage(cfg.retrieval_percentage)
+    let orbs: str = bool_str(cfg.retrieve_xp_orbs)
+    let next: str = bool_str(cfg.retrieve_until_next_level)
+    let prev: str = bool_str(cfg.store_until_previous_level)
+    "xptome: max_xp=${cfg.max_xp} retrieval_percentage=$pct retrieve_xp_orbs=$orbs retrieve_until_next_level=$next store_until_previous_level=$prev"
+}
+
+/// Evaluates a server-side `/xptome` command against `cfg`, enforcing `perm_level >= 2`
+/// on `set`, `reset`, and `reload`.
+pub fn eval_server_command(mut cfg: Config, text: str, perm_level: u32) -> CommandResult {
+    match parse_command(text) {
+        .NotOurs => CommandResult {
+            handled: false, changed: false, reload_requested: false, denied: false, message: ""
+        },
+        .OpenConfig => CommandResult {
+            handled: true, changed: false, reload_requested: false, denied: false,
+            message: "xptome: /xptome config opens the client-side config screen"
+        },
+        .Status => CommandResult {
+            handled: true, changed: false, reload_requested: false, denied: false,
+            message: format_config_status(cfg)
+        },
+        .Help => CommandResult {
+            handled: true, changed: false, reload_requested: false, denied: false,
+            message: "xptome: /xptome [status|config|get <key>|set <key> <val>|reset|reload|help] (keys: max_xp, retrieval_percentage, retrieve_xp_orbs, retrieve_until_next_level, store_until_previous_level)"
+        },
+        .Get { key } => {
+            match config_get_field(cfg, key) {
+                .Some(val) => CommandResult {
+                    handled: true, changed: false, reload_requested: false, denied: false,
+                    message: "xptome: $key = $val"
+                },
+                .None => CommandResult {
+                    handled: true, changed: false, reload_requested: false, denied: true,
+                    message: "xptome: unknown config key '$key'"
+                },
+            }
+        },
+        .Set { key, value } => {
+            if perm_level < CMD_ADMIN_PERM_LEVEL {
+                return CommandResult {
+                    handled: true, changed: false, reload_requested: false, denied: true,
+                    message: "xptome: permission denied (requires op level 2)"
+                }
+            }
+            if !config_set_field(mut cfg, key, value) {
+                return CommandResult {
+                    handled: true, changed: false, reload_requested: false, denied: true,
+                    message: "xptome: invalid key or value '$key' = '$value'"
+                }
+            }
+            let shown: str = config_get_field(cfg, key) ?? value
+            CommandResult {
+                handled: true, changed: true, reload_requested: false, denied: false,
+                message: "xptome: set $key = $shown"
+            }
+        },
+        .Reset => {
+            if perm_level < CMD_ADMIN_PERM_LEVEL {
+                return CommandResult {
+                    handled: true, changed: false, reload_requested: false, denied: true,
+                    message: "xptome: permission denied (requires op level 2)"
+                }
+            }
+            cfg = config_default()
+            CommandResult {
+                handled: true, changed: true, reload_requested: false, denied: false,
+                message: "xptome: reset config to defaults"
+            }
+        },
+        .Reload => {
+            if perm_level < CMD_ADMIN_PERM_LEVEL {
+                return CommandResult {
+                    handled: true, changed: false, reload_requested: false, denied: true,
+                    message: "xptome: permission denied (requires op level 2)"
+                }
+            }
+            CommandResult {
+                handled: true, changed: false, reload_requested: true, denied: false,
+                message: "xptome: reloaded config/xptome.bcfg"
+            }
+        },
+        .Invalid { reason } => CommandResult {
+            handled: true, changed: false, reload_requested: false, denied: true,
+            message: move reason
+        },
+    }
+}

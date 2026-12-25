@@ -1,0 +1,14 @@
+Package {
+    name: "xptome"
+    caps: []
+    unloaded: ["marrow.blood"]
+    deps: [
+        Dep { name: "marrow", caps: [] },
+        Dep { name: "content", caps: [] },
+        Dep { name: "component", caps: [] },
+        Dep { name: "nbt", caps: [] },
+        Dep { name: "resource", caps: [] },
+        Dep { name: "wire", caps: [] },
+        Dep { name: "kit_vanilla", caps: [] },
+    ]
+}

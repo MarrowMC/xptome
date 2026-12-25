@@ -1,0 +1,182 @@
+namespace xptome
+
+// Localization lookup and dynamic tooltip builders matching upstream
+// `XPTomeItem.appendHoverText` and `OldXPTomeItem.appendHoverText` (v2.5.2).
+//
+// Ready to wire directly into `HOOK_ITEM_TOOLTIP` once Pillar B (`GAP-XPT-01`)
+// lands; intentionally never bakes static `minecraft:lore` onto item stacks.
+
+priv const I18N_BUF_BYTES: u64 = 512u64
+
+/// Minecraft `ChatFormatting` colors used by XP Tome tooltips.
+@derive(Copy, Eq)
+pub enum TooltipColor {
+    /// `ChatFormatting.GRAY` (`#AAAAAA`, `§7`).
+    Gray
+    /// `ChatFormatting.AQUA` (`#55FFFF`, `§b`).
+    Aqua
+    /// `ChatFormatting.GREEN` (`#55FF55`, `§a`).
+    Green
+    /// `ChatFormatting.YELLOW` (`#FFFF55`, `§e`).
+    Yellow
+    /// `ChatFormatting.RED` (`#FF5555`, `§c`).
+    Red
+}
+
+/// Per-component visibility flags matching vanilla `TooltipDisplay`.
+@derive(Copy, Eq)
+pub struct TooltipVisibility {
+    /// `TooltipDisplay.hideTooltip()`.
+    pub hide_all: bool
+    /// `TooltipDisplay.shows(xpbook:store_until_previous_level)`.
+    pub show_store: bool
+    /// `TooltipDisplay.shows(xpbook:retrieve_until_next_level)`.
+    pub show_retrieve: bool
+    /// `TooltipDisplay.shows(xpbook:retrieve_xp_orbs)`.
+    pub show_orbs: bool
+    /// `TooltipDisplay.shows(xpbook:stored_xp)`.
+    pub show_stored_xp: bool
+}
+
+/// One styled line appended to an item's hover tooltip.
+pub struct TooltipLine {
+    /// Plain localized text (no leading `§` code).
+    pub text: str
+    /// Semantic `ChatFormatting` color.
+    pub color: TooltipColor
+}
+
+/// Returns default `TooltipVisibility` with all lines visible.
+@budget(max_heap_allocs: 0)
+pub fn tooltip_visibility_all() -> TooltipVisibility {
+    TooltipVisibility {
+        hide_all: false
+        show_store: true
+        show_retrieve: true
+        show_orbs: true
+        show_stored_xp: true
+    }
+}
+
+/// Returns the `0xRRGGBBFF` RGBA color for `c`.
+@budget(max_heap_allocs: 0)
+pub fn tooltip_color_rgba(c: TooltipColor) -> u32 {
+    match c {
+        .Gray => 0xAAAA_AAFFu32,
+        .Aqua => 0x55FF_FFFFu32,
+        .Green => 0x55FF_55FFu32,
+        .Yellow => 0xFFFF_55FFu32,
+        .Red => 0xFF55_55FFu32,
+    }
+}
+
+/// Returns the legacy Minecraft formatting prefix (`§7`, `§b`, `§a`, `§e`, `§c`) for `c`.
+@budget(max_heap_allocs: 0)
+pub fn tooltip_color_code(c: TooltipColor) -> str {
+    match c {
+        .Gray => "§7",
+        .Aqua => "§b",
+        .Green => "§a",
+        .Yellow => "§e",
+        .Red => "§c",
+    }
+}
+
+/// Formats a `TooltipLine` with its leading legacy `§` color code.
+pub fn tooltip_line_rich(line: TooltipLine) -> str {
+    let out: str = tooltip_color_code(line.color).clone()
+    out.push(line.text)
+    out
+}
+
+/// Returns the `stored_xp` tooltip color matching upstream `XPTomeItem.appendHoverText`:
+/// `Red` for `>= 100%`, `Yellow` for `>= 90%`, `Green` otherwise.
+/// Uses exact `i64` arithmetic so floating-point rounding never flips the 90% threshold.
+@budget(max_heap_allocs: 0)
+pub fn stored_xp_color(stored_xp: i32, max_xp: i32) -> TooltipColor {
+    let s: i64 = if stored_xp < 0i32 { 0i64 } else { stored_xp.to_i64() }
+    let m: i64 = if max_xp < MIN_MAX_XP { 1i64 } else { max_xp.to_i64() }
+    if s >= m {
+        .Red
+    } else if s * 10i64 >= m * 9i64 {
+        .Yellow
+    } else {
+        .Green
+    }
+}
+
+/// Looks up `key` in the active locale via `marrow.Assets.localize`, returning `fallback` when absent.
+pub fn tr(key: str, fallback: str) -> str needs { marrow.Assets } {
+    let buf: [u8; 512] = [0u8; 512]
+    let total: u32 = marrow.Assets.localize(marrow.channel_hash(key), mut buf)
+    if total == 0u32 || total.to_u64() > I18N_BUF_BYTES {
+        return fallback.clone()
+    }
+    let n: u64 = total.to_u64()
+    try {
+        std.text.from_utf8_slice(buf[0u64..n])?
+    } catch {
+        std.Malformed { .. } => fallback.clone(),
+    }
+}
+
+/// Replaces `%1$s` and `%2$s` placeholders in `template` with decimal `a` and `b`.
+pub fn format_two_i32(template: str, a: i32, b: i32) -> str {
+    let sa: str = ""
+    std.text.push_i64(mut sa, a.to_i64())
+    let sb: str = ""
+    std.text.push_i64(mut sb, b.to_i64())
+    let step1: str = template.replace("%1$$s", sa)
+    step1.replace("%2$$s", sb)
+}
+
+/// Builds the localized tooltip lines for `xpbook:xp_tome` matching `XPTomeItem.appendHoverText`.
+pub fn build_tome_tooltip_lines(tome: EffectiveTome, vis: TooltipVisibility) -> Vec<TooltipLine> needs { marrow.Assets } {
+    let out: Vec<TooltipLine> = Vec.new<TooltipLine>()
+    if vis.hide_all {
+        return out
+    }
+    if vis.show_store {
+        let txt: str = if tome.store_until_previous_level {
+            tr("xpbook.tooltip.store.previous", "Sneak + right-click to store at most one level of XP")
+        } else {
+            tr("xpbook.tooltip.store.max", "Sneak + right-click to store as much XP as possible")
+        }
+        out.push(TooltipLine { text: move txt, color: .Gray })
+    }
+    if vis.show_retrieve {
+        let txt: str = if tome.retrieve_until_next_level {
+            tr("xpbook.tooltip.retrieve.next", "Right-click to retrieve at most one level of XP")
+        } else {
+            tr("xpbook.tooltip.retrieve.max", "Right-click to retrieve all XP")
+        }
+        out.push(TooltipLine { text: move txt, color: .Gray })
+    }
+    if tome.retrieve_xp_orbs && vis.show_orbs {
+        let txt: str = tr("xpbook.tooltip.retrieve.orb", "Creates XP orbs")
+        out.push(TooltipLine { text: move txt, color: .Aqua })
+    }
+    if vis.show_stored_xp {
+        let stored: i32 = if tome.stored_xp < 0i32 { 0i32 } else { tome.stored_xp }
+        let max_xp: i32 = if tome.max_xp < MIN_MAX_XP { DEFAULT_MAX_XP } else { tome.max_xp }
+        let tpl: str = tr("xpbook.tooltip.stored_xp", "%1$$s/%2$$s XP stored")
+        let txt: str = format_two_i32(tpl, stored, max_xp)
+        out.push(TooltipLine { text: move txt, color: stored_xp_color(stored, max_xp) })
+    }
+    out
+}
+
+/// Builds the localized tooltip line for deprecated `xpbook:xp_book` (`OldXPTomeItem.appendHoverText`).
+/// Uses `xpbook.tooltip.stored_xp` (with `xpbook.tooltip.3` also aliased in `en_us.json`) so no raw
+/// translation key is ever shown in any locale.
+pub fn build_old_book_tooltip_lines(damage: u32, vis: TooltipVisibility) -> Vec<TooltipLine> needs { marrow.Assets } {
+    let out: Vec<TooltipLine> = Vec.new<TooltipLine>()
+    if vis.hide_all || !vis.show_stored_xp {
+        return out
+    }
+    let stored: i32 = old_book_stored_xp(damage)
+    let tpl: str = tr("xpbook.tooltip.stored_xp", "%1$$s/%2$$s XP stored")
+    let txt: str = format_two_i32(tpl, stored, OLD_MAX_STORAGE)
+    out.push(TooltipLine { text: move txt, color: .Gray })
+    out
+}

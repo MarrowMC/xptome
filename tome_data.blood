@@ -1,0 +1,535 @@
+namespace xptome
+
+// Per-stack XP Tome data model and canonical `minecraft:custom_data` NBT / SNBT /
+// `MCP1` codec.
+//
+// Fields are stored directly in `minecraft:custom_data` under the upstream
+// `xpbook:*` keys with unsigned UTF-8-sorted compound keys matching
+// `JavaNbtMutf8.writeNamedCompoundCanonical`. This lets stacks:
+//   - round-trip byte-for-byte through `Mc264StackSerializer` across inventories,
+//     chests, chiseled bookshelves, item drops, and world saves;
+//   - be read directly via `ITEM_TEXT_CUSTOM_DATA` when a stack has a
+//     JVM-originated `meta_id` (for example after `/give` or rename);
+//   - preserve all sibling `MCP1` entries and sibling `minecraft:custom_data`
+//     fields present in the input patch;
+//   - toggle `minecraft:enchantment_glint_override` (`TAG_Byte(1)`) cleanly
+//     whenever `stored_xp > 0`.
+
+/// Maximum NBT nesting depth allowed when decoding `minecraft:custom_data`.
+pub const TOME_NBT_MAX_DEPTH: u32 = 32u32
+
+/// Maximum NBT node count allowed when decoding `minecraft:custom_data`.
+pub const TOME_NBT_MAX_NODES: u32 = 4096u32
+
+/// Maximum `ITEM_TEXT_CUSTOM_DATA` SNBT byte length read from the host mirror.
+pub const TOME_SNBT_MAX_BYTES: u64 = 32_768u64
+
+/// Reserved `minecraft:custom_data` key owned by `Mc264StackSerializer`.
+priv const RESERVED_RAW_MCP1_KEY: str = "marrow:mcp1"
+
+/// Per-stack XP Tome component data (all 6 upstream `xpbook:*` components).
+/// `None` on an override field inherits the active `Config` default.
+@derive(Copy)
+pub struct TomeData {
+    /// Stored XP points (`0..=MAX_XP_LIMIT`).
+    pub stored_xp: i32
+    /// Optional per-stack `xpbook:max_xp` override (`1..=MAX_XP_LIMIT`).
+    pub max_xp_override: Option<i32>
+    /// Optional per-stack `xpbook:retrieval_percentage` override (`0.0..=1.0`).
+    pub retrieval_pct_override: Option<f64>
+    /// Optional per-stack `xpbook:retrieve_xp_orbs` override.
+    pub retrieve_orbs_override: Option<bool>
+    /// Optional per-stack `xpbook:retrieve_until_next_level` override.
+    pub retrieve_next_override: Option<bool>
+    /// Optional per-stack `xpbook:store_until_previous_level` override.
+    pub store_prev_override: Option<bool>
+}
+
+/// Returns an empty, default `TomeData` (`stored_xp = 0`, no per-stack overrides).
+@budget(max_heap_allocs: 0)
+pub fn tome_data_empty() -> TomeData {
+    TomeData {
+        stored_xp: 0i32
+        max_xp_override: .None
+        retrieval_pct_override: .None
+        retrieve_orbs_override: .None
+        retrieve_next_override: .None
+        store_prev_override: .None
+    }
+}
+
+/// Returns `true` when `d` has `stored_xp <= 0` and no per-stack overrides.
+@budget(max_heap_allocs: 0)
+pub fn tome_data_is_default(d: TomeData) -> bool {
+    d.stored_xp <= 0i32
+        && d.max_xp_override.is_none()
+        && d.retrieval_pct_override.is_none()
+        && d.retrieve_orbs_override.is_none()
+        && d.retrieve_next_override.is_none()
+        && d.store_prev_override.is_none()
+}
+
+/// Compares two `TomeData` values for exact equality (normalizing `-0.0` to `0.0`).
+@budget(max_heap_allocs: 0)
+pub fn tome_data_eq(a: TomeData, b: TomeData) -> bool {
+    let pct_ok: bool = match (a.retrieval_pct_override, b.retrieval_pct_override) {
+        (.None, .None) => true,
+        (.Some(x), .Some(y)) => {
+            let nx: f64 = if x == 0.0f64 { 0.0f64 } else { x }
+            let ny: f64 = if y == 0.0f64 { 0.0f64 } else { y }
+            nx.to_bits() == ny.to_bits()
+        },
+        _ => false,
+    }
+    a.stored_xp == b.stored_xp
+        && a.max_xp_override == b.max_xp_override
+        && pct_ok
+        && a.retrieve_orbs_override == b.retrieve_orbs_override
+        && a.retrieve_next_override == b.retrieve_next_override
+        && a.store_prev_override == b.store_prev_override
+}
+
+/// Resolves `d` against `cfg` defaults into an `EffectiveTome`.
+@budget(max_heap_allocs: 0)
+pub fn resolve_tome(d: TomeData, cfg: Config) -> EffectiveTome {
+    let stored: i32 = if d.stored_xp < 0i32 { 0i32 } else { d.stored_xp }
+    let raw_max: i32 = d.max_xp_override ?? cfg.max_xp
+    let max_xp: i32 = if raw_max < MIN_MAX_XP { DEFAULT_MAX_XP } else { raw_max }
+    let raw_pct: f64 = d.retrieval_pct_override ?? cfg.retrieval_percentage
+    EffectiveTome {
+        stored_xp: stored
+        max_xp: max_xp
+        retrieval_percentage: sanitize_retrieval_pct(raw_pct)
+        retrieve_xp_orbs: d.retrieve_orbs_override ?? cfg.retrieve_xp_orbs
+        retrieve_until_next_level: d.retrieve_next_override ?? cfg.retrieve_until_next_level
+        store_until_previous_level: d.store_prev_override ?? cfg.store_until_previous_level
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn is_tome_nbt_key(name: str) -> bool {
+    name == KEY_STORED_XP
+        || name == KEY_MAX_XP
+        || name == KEY_RETRIEVAL_PCT
+        || name == KEY_RETRIEVE_ORBS
+        || name == KEY_RETRIEVE_NEXT
+        || name == KEY_STORE_PREV
+        || name == KEY_LEGACY_XP
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cmp_utf8_bytes(a: str, b: str) -> i32 {
+    let na: u64 = a.len()
+    let nb: u64 = b.len()
+    let n: u64 = if na < nb { na } else { nb }
+    let i: u64 = 0u64
+    while i < n {
+        let ba: u8 = a.byte(i)
+        let bb: u8 = b.byte(i)
+        if ba < bb { return -1i32 }
+        if ba > bb { return 1i32 }
+        i += 1u64
+    }
+    if na < nb { -1i32 } else if na > nb { 1i32 } else { 0i32 }
+}
+
+priv fn read_nbt_i32_range(doc: nbt.NbtDoc, node: u32, lo: i64, hi: i64) -> Option<i32> {
+    let tag: u8 = doc.tag_of(node)
+    if tag != nbt.TAG_BYTE && tag != nbt.TAG_SHORT && tag != nbt.TAG_INT && tag != nbt.TAG_LONG {
+        return .None
+    }
+    let .Some(v) = doc.as_i64(node) else { return .None }
+    if v < lo || v > hi {
+        return .None
+    }
+    .Some(v.to_i32())
+}
+
+priv fn read_nbt_unit_or_bool(doc: nbt.NbtDoc, node: u32) -> Option<bool> {
+    let tag: u8 = doc.tag_of(node)
+    if tag == nbt.TAG_BYTE {
+        let .Some(v) = doc.as_i64(node) else { return .None }
+        return .Some(v != 0i64)
+    }
+    if tag == nbt.TAG_COMPOUND && doc.compound_len(node) == 0u32 {
+        // Matches upstream `Unit.CODEC` (`{}`) when passed in `custom_data`.
+        return .Some(true)
+    }
+    .None
+}
+
+priv fn read_nbt_pct(doc: nbt.NbtDoc, node: u32) -> Option<f64> {
+    let tag: u8 = doc.tag_of(node)
+    let v: f64 = if tag == nbt.TAG_DOUBLE {
+        let .Some(d) = doc.as_f64(node) else { return .None }
+        d
+    } else if tag == nbt.TAG_FLOAT {
+        let .Some(f) = doc.as_f32(node) else { return .None }
+        f.to_f64()
+    } else if tag == nbt.TAG_BYTE || tag == nbt.TAG_SHORT || tag == nbt.TAG_INT {
+        let .Some(iv) = doc.as_i64(node) else { return .None }
+        iv.to_f64()
+    } else {
+        return .None
+    }
+    if !std.f64.is_finite(v) || v < 0.0f64 || v > 1.0f64 {
+        return .None
+    }
+    .Some(if v == 0.0f64 { 0.0f64 } else { v })
+}
+
+/// Extracts and strictly validates `TomeData` from a parsed `minecraft:custom_data` `NbtDoc`.
+/// Fails closed (`.None`) if the root is not a compound or any `xpbook:*` field has an invalid
+/// type or out-of-range value.
+pub fn decode_tome_from_nbt_doc(doc: nbt.NbtDoc) -> Option<TomeData> {
+    let root: u32 = doc.root
+    if doc.tag_of(root) != nbt.TAG_COMPOUND {
+        return .None
+    }
+    let out: TomeData = tome_data_empty()
+    let max_i64: i64 = MAX_XP_LIMIT.to_i64()
+
+    if doc.get_field(root, KEY_STORED_XP) is .Some(n) {
+        let .Some(v) = read_nbt_i32_range(doc, n, 0i64, max_i64) else { return .None }
+        out.stored_xp = v
+    } else if doc.get_field(root, KEY_LEGACY_XP) is .Some(n) {
+        // Legacy pre-1.20.5 `xp` tag migration (`ItemStackComponentizationFixMixin`).
+        let .Some(v) = read_nbt_i32_range(doc, n, 0i64, max_i64) else { return .None }
+        out.stored_xp = v
+    }
+
+    if doc.get_field(root, KEY_MAX_XP) is .Some(n) {
+        let .Some(v) = read_nbt_i32_range(doc, n, 1i64, max_i64) else { return .None }
+        out.max_xp_override = .Some(v)
+    }
+    if doc.get_field(root, KEY_RETRIEVAL_PCT) is .Some(n) {
+        let .Some(v) = read_nbt_pct(doc, n) else { return .None }
+        out.retrieval_pct_override = .Some(v)
+    }
+    if doc.get_field(root, KEY_RETRIEVE_ORBS) is .Some(n) {
+        let .Some(v) = read_nbt_unit_or_bool(doc, n) else { return .None }
+        out.retrieve_orbs_override = .Some(v)
+    }
+    if doc.get_field(root, KEY_RETRIEVE_NEXT) is .Some(n) {
+        let .Some(v) = read_nbt_unit_or_bool(doc, n) else { return .None }
+        out.retrieve_next_override = .Some(v)
+    }
+    if doc.get_field(root, KEY_STORE_PREV) is .Some(n) {
+        let .Some(v) = read_nbt_unit_or_bool(doc, n) else { return .None }
+        out.store_prev_override = .Some(v)
+    }
+    .Some(out)
+}
+
+/// Parses `minecraft:custom_data` SNBT (as returned by `ITEM_TEXT_CUSTOM_DATA`) into `TomeData`.
+/// Empty SNBT returns `.Some(tome_data_empty())`; malformed or out-of-range SNBT returns `.None`.
+pub fn decode_tome_from_snbt(snbt: str) -> Option<TomeData> {
+    if snbt.is_empty() {
+        return .Some(tome_data_empty())
+    }
+    if snbt.len() > TOME_SNBT_MAX_BYTES {
+        return .None
+    }
+    let parsed: Option<nbt.NbtDoc> = match (try nbt.parse_snbt_limited(snbt, TOME_NBT_MAX_DEPTH, TOME_NBT_MAX_NODES)) {
+        .Ok(d) => .Some(move d),
+        .Err(_) => .None,
+    }
+    let .Some(doc) = parsed else { return .None }
+    decode_tome_from_nbt_doc(doc)
+}
+
+/// Parses `minecraft:custom_data` SNBT into an `NbtDoc` for preserving sibling custom-data keys.
+pub fn parse_custom_data_snbt(snbt: str) -> Option<nbt.NbtDoc> {
+    if snbt.is_empty() || snbt.len() > TOME_SNBT_MAX_BYTES {
+        return .None
+    }
+    let parsed: Option<nbt.NbtDoc> = match (try nbt.parse_snbt_limited(snbt, TOME_NBT_MAX_DEPTH, TOME_NBT_MAX_NODES)) {
+        .Ok(d) => .Some(move d),
+        .Err(_) => .None,
+    }
+    let .Some(doc) = parsed else { return .None }
+    if doc.tag_of(doc.root) != nbt.TAG_COMPOUND {
+        return .None
+    }
+    .Some(move doc)
+}
+
+priv fn decode_custom_data_nbt(raw: [u8]) -> Option<nbt.NbtDoc> {
+    if raw.len() < 4u64 || raw[0u64] != nbt.TAG_COMPOUND {
+        return .None
+    }
+    let parsed: Option<nbt.NbtDoc> = match (try nbt.decode_nbt(raw, TOME_NBT_MAX_DEPTH, TOME_NBT_MAX_NODES)) {
+        .Ok(d) => .Some(move d),
+        .Err(_) => .None,
+    }
+    let .Some(doc) = parsed else { return .None }
+    if doc.tag_of(doc.root) != nbt.TAG_COMPOUND {
+        return .None
+    }
+    .Some(move doc)
+}
+
+priv struct NamedNode {
+    pub name: str
+    pub node: u32
+}
+
+priv fn sort_named_nodes(mut items: Vec<NamedNode>) {
+    let n: u64 = items.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j: u64 = i
+        while j > 0u64 && cmp_utf8_bytes(items[j - 1u64].name, items[j].name) > 0i32 {
+            let prev_name: str = items[j - 1u64].name.clone()
+            let prev_node: u32 = items[j - 1u64].node
+            let cur_name: str = items[j].name.clone()
+            let cur_node: u32 = items[j].node
+            items[j - 1u64] = NamedNode { name: move cur_name, node: cur_node }
+            items[j] = NamedNode { name: move prev_name, node: prev_node }
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+priv fn clone_nbt_node_sorted(src: nbt.NbtDoc, node: u32, mut dst: nbt.NbtDoc, depth: u32) -> Option<u32> {
+    if depth > TOME_NBT_MAX_DEPTH {
+        return .None
+    }
+    let tag: u8 = src.tag_of(node)
+    if tag == nbt.TAG_BYTE {
+        let .Some(v) = src.as_i64(node) else { return .None }
+        return .Some(dst.new_byte(v.to_i8()))
+    }
+    if tag == nbt.TAG_SHORT {
+        let .Some(v) = src.as_i64(node) else { return .None }
+        return .Some(dst.new_short(v.to_i16()))
+    }
+    if tag == nbt.TAG_INT {
+        let .Some(v) = src.as_i64(node) else { return .None }
+        return .Some(dst.new_int(v.to_i32()))
+    }
+    if tag == nbt.TAG_LONG {
+        let .Some(v) = src.as_i64(node) else { return .None }
+        return .Some(dst.new_long(v))
+    }
+    if tag == nbt.TAG_FLOAT {
+        let .Some(v) = src.as_f32(node) else { return .None }
+        return .Some(dst.new_float(v))
+    }
+    if tag == nbt.TAG_DOUBLE {
+        let .Some(v) = src.as_f64(node) else { return .None }
+        return .Some(dst.new_double(v))
+    }
+    if tag == nbt.TAG_STRING {
+        let .Some(s) = src.as_str(node) else { return .None }
+        return .Some(dst.new_string(s))
+    }
+    if tag == nbt.TAG_BYTE_ARRAY {
+        let .Some(bs) = src.as_bytes(node) else { return .None }
+        return .Some(dst.new_byte_array(bs))
+    }
+    if tag == nbt.TAG_INT_ARRAY {
+        let .Some(is_) = src.as_ints(node) else { return .None }
+        return .Some(dst.new_int_array(is_))
+    }
+    if tag == nbt.TAG_LONG_ARRAY {
+        let .Some(ls) = src.as_longs(node) else { return .None }
+        return .Some(dst.new_long_array(ls))
+    }
+    if tag == nbt.TAG_LIST {
+        let elem_tag: u8 = src.list_elem_tag(node)
+        let out_list: u32 = dst.new_list(elem_tag)
+        let len: u32 = src.list_len(node)
+        let i: u32 = 0u32
+        while i < len {
+            let .Some(ch) = src.list_at(node, i) else { return .None }
+            let .Some(cloned) = clone_nbt_node_sorted(src, ch, mut dst, depth + 1u32) else { return .None }
+            if !dst.list_push(out_list, cloned) {
+                return .None
+            }
+            i += 1u32
+        }
+        return .Some(out_list)
+    }
+    if tag == nbt.TAG_COMPOUND {
+        let len: u32 = src.compound_len(node)
+        let entries: Vec<NamedNode> = Vec.new<NamedNode>()
+        let i: u32 = 0u32
+        while i < len {
+            let .Some((k, ch)) = src.compound_entry_at(node, i) else { return .None }
+            entries.push(NamedNode { name: move k, node: ch })
+            i += 1u32
+        }
+        sort_named_nodes(mut entries)
+        let out_c: u32 = dst.new_compound()
+        let j: u64 = 0u64
+        while j < entries.len() {
+            let .Some(cloned) = clone_nbt_node_sorted(src, entries[j].node, mut dst, depth + 1u32) else { return .None }
+            if !dst.put_child(out_c, entries[j].name, cloned) {
+                return .None
+            }
+            j += 1u64
+        }
+        return .Some(out_c)
+    }
+    .None
+}
+
+/// Encodes `data` merged with any non-`xpbook:*` sibling fields from `existing` into canonical
+/// named-root (empty root name, unsigned UTF-8-sorted keys) binary NBT bytes.
+/// Returns `.Some(empty_vec)` when the resulting compound has zero fields, or `.None` on error.
+pub fn encode_tome_custom_data_nbt(data: TomeData, existing: Option<nbt.NbtDoc>) -> Option<Vec<u8>> {
+    let dst: nbt.NbtDoc = nbt.NbtDoc.new()
+    let entries: Vec<NamedNode> = Vec.new<NamedNode>()
+
+    if existing is .Some(src) {
+        if src.tag_of(src.root) != nbt.TAG_COMPOUND {
+            return .None
+        }
+        let len: u32 = src.compound_len(src.root)
+        let i: u32 = 0u32
+        while i < len {
+            let .Some((k, ch)) = src.compound_entry_at(src.root, i) else { return .None }
+            if !is_tome_nbt_key(k) && k != RESERVED_RAW_MCP1_KEY {
+                let .Some(cloned) = clone_nbt_node_sorted(src, ch, mut dst, 1u32) else { return .None }
+                entries.push(NamedNode { name: move k, node: cloned })
+            }
+            i += 1u32
+        }
+    }
+
+    if data.stored_xp > 0i32 {
+        let n: u32 = dst.new_int(data.stored_xp)
+        entries.push(NamedNode { name: KEY_STORED_XP.clone(), node: n })
+    }
+    if data.max_xp_override is .Some(mx) {
+        let safe_mx: i32 = if mx < MIN_MAX_XP { MIN_MAX_XP } else { mx }
+        let n: u32 = dst.new_int(safe_mx)
+        entries.push(NamedNode { name: KEY_MAX_XP.clone(), node: n })
+    }
+    if data.retrieval_pct_override is .Some(pct) {
+        let n: u32 = dst.new_double(sanitize_retrieval_pct(pct))
+        entries.push(NamedNode { name: KEY_RETRIEVAL_PCT.clone(), node: n })
+    }
+    if data.retrieve_orbs_override is .Some(b) {
+        let n: u32 = dst.new_byte(if b { 1i8 } else { 0i8 })
+        entries.push(NamedNode { name: KEY_RETRIEVE_ORBS.clone(), node: n })
+    }
+    if data.retrieve_next_override is .Some(b) {
+        let n: u32 = dst.new_byte(if b { 1i8 } else { 0i8 })
+        entries.push(NamedNode { name: KEY_RETRIEVE_NEXT.clone(), node: n })
+    }
+    if data.store_prev_override is .Some(b) {
+        let n: u32 = dst.new_byte(if b { 1i8 } else { 0i8 })
+        entries.push(NamedNode { name: KEY_STORE_PREV.clone(), node: n })
+    }
+
+    if entries.is_empty() {
+        return .Some(Vec.new<u8>())
+    }
+
+    sort_named_nodes(mut entries)
+    let root: u32 = dst.root
+    let j: u64 = 0u64
+    while j < entries.len() {
+        if !dst.put_child(root, entries[j].name, entries[j].node) {
+            return .None
+        }
+        j += 1u64
+    }
+    dst.root_name = ""
+    .Some(nbt.encode_nbt(dst))
+}
+
+/// Reads `TomeData` from a canonical `MCP1` patch (reading `minecraft:custom_data`).
+/// Empty `MCP1` returns `.Some(tome_data_empty())`; corrupt `MCP1` or invalid `xpbook:*`
+/// values return `.None`.
+pub fn decode_tome_from_mcp1(raw: [u8]) -> Option<TomeData> {
+    if raw.len() == 0u64 || component.is_empty_canonical_patch(raw) {
+        return .Some(tome_data_empty())
+    }
+    let .Some(patch) = component.decode_patch(raw) else {
+        return .None
+    }
+    let .Some(cd_bytes) = patch.get_payload(component.KEY_CUSTOM_DATA) else {
+        return .Some(tome_data_empty())
+    }
+    let .Some(doc) = decode_custom_data_nbt(cd_bytes) else {
+        return .None
+    }
+    decode_tome_from_nbt_doc(doc)
+}
+
+/// Applies `data` onto an existing canonical `MCP1` patch `base_raw` (preserving all sibling
+/// `MCP1` components and sibling `minecraft:custom_data` keys, optionally seeded from
+/// `fallback_custom_data_snbt` and `fallback_custom_name` when `base_raw` is empty), sets or
+/// clears `minecraft:enchantment_glint_override` (`stored_xp > 0`), and returns canonical
+/// `MCP1` bytes ready for `WorldWrite.component_intern`.
+///
+/// Returns `component.empty_patch_bytes()` when no components remain (so callers use `meta_id = 0`).
+pub fn write_tome_to_mcp1(
+    base_raw: [u8],
+    data: TomeData,
+    fallback_custom_data_snbt: str,
+    fallback_custom_name: str,
+) -> Option<Vec<u8>> {
+    let has_base: bool = base_raw.len() > 0u64 && !component.is_empty_canonical_patch(base_raw)
+    let patch: component.ComponentPatch = if has_base {
+        let .Some(p) = component.decode_patch(base_raw) else { return .None }
+        p
+    } else {
+        component.ComponentPatch.new()
+    }
+
+    let existing_cd: Option<nbt.NbtDoc> = if patch.get_payload(component.KEY_CUSTOM_DATA) is .Some(cd_bytes) {
+        let .Some(doc) = decode_custom_data_nbt(cd_bytes) else { return .None }
+        .Some(move doc)
+    } else if !has_base && !fallback_custom_data_snbt.is_empty() {
+        let .Some(doc) = parse_custom_data_snbt(fallback_custom_data_snbt) else { return .None }
+        .Some(move doc)
+    } else {
+        .None
+    }
+
+    let .Some(cd_nbt) = encode_tome_custom_data_nbt(data, existing_cd) else {
+        return .None
+    }
+    if cd_nbt.is_empty() {
+        let _c: bool = patch.clear_key(component.KEY_CUSTOM_DATA)
+    } else {
+        patch.set_key(component.KEY_CUSTOM_DATA, cd_nbt.view_of())
+    }
+
+    // Preserve plain custom name when rewriting a JVM-originated stack without `component_get`
+    // (full styled/arbitrary sibling component preservation awaits `GAP-XPT-02` / Pillar B).
+    if !has_base && !fallback_custom_name.is_empty() && !patch.has_key(component.KEY_CUSTOM_NAME) {
+        let has_nul: bool = false
+        let ni: u64 = 0u64
+        while ni < fallback_custom_name.len() {
+            if fallback_custom_name.byte(ni) == 0u8 {
+                has_nul = true
+            }
+            ni += 1u64
+        }
+        if !has_nul {
+            let nb: Vec<u8> = std.bytes.of_str(fallback_custom_name)
+            patch.set_key(component.KEY_CUSTOM_NAME, nb.view_of())
+        }
+    }
+
+    // Conditional enchantment glint (`XPTomeItem.isFoil`: `stored_xp > 0`).
+    // `Mc264StackSerializer` decodes `minecraft:enchantment_glint_override` via
+    // `NbtIo.readAnyTag`: `TAG_Byte (0x01)` followed by value `0x01` (`true`).
+    if is_foil(data.stored_xp) {
+        let glint_true: [u8; 2] = [nbt.TAG_BYTE, 1u8]
+        patch.set_key(KEY_GLINT_OVERRIDE, glint_true)
+    } else {
+        let _g: bool = patch.clear_key(KEY_GLINT_OVERRIDE)
+    }
+
+    if patch.is_empty() {
+        return .Some(component.empty_patch_bytes())
+    }
+    component.encode_patch_checked(patch)
+}

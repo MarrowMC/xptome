@@ -1,0 +1,22 @@
+{
+  "item.xpbook.xp_book": "OLD - RIGHTCLICK TO CONVERT",
+  "item.xpbook.xp_tome": "XP Tome",
+  "xpbook.tooltip.store.max": "Sneak + right-click to store as much XP as possible",
+  "xpbook.tooltip.store.previous": "Sneak + right-click to store at most one level of XP",
+  "xpbook.tooltip.retrieve.max": "Right-click to retrieve all XP",
+  "xpbook.tooltip.retrieve.next": "Right-click to retrieve at most one level of XP",
+  "xpbook.tooltip.retrieve.orb": "Creates XP orbs",
+  "xpbook.tooltip.stored_xp": "%1$s/%2$s XP stored",
+  "xpbook.tooltip.3": "%1$s/%2$s XP stored",
+  "config.xptome.title": "XP Tome Config",
+  "config.xptome.max_xp": "Max XP",
+  "config.xptome.max_xp.tooltip": "Maximum XP points an XP Tome can hold (1 to 2147483647). Default 1395 is 30 levels.",
+  "config.xptome.retrieval_percentage": "Retrieval %",
+  "config.xptome.retrieval_percentage.tooltip": "Percentage of stored XP returned when retrieving from the tome.",
+  "config.xptome.retrieve_xp_orbs": "Retrieve as XP Orbs",
+  "config.xptome.retrieve_xp_orbs.tooltip": "Spawn retrieved XP as orbs (useful for Mending). Pending Marrow spawn_xp_orb support.",
+  "config.xptome.retrieve_until_next_level": "Retrieve Until Next Level",
+  "config.xptome.retrieve_until_next_level.tooltip": "Retrieve only enough XP at a time to reach your next level.",
+  "config.xptome.store_until_previous_level": "Store Until Previous Level",
+  "config.xptome.store_until_previous_level.tooltip": "Store only enough XP at a time to reach your previous level."
+}

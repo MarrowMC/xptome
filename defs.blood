@@ -1,0 +1,198 @@
+namespace xptome
+
+// Canonical identifiers, constants, and `MCNT` content registration for the
+// unofficial Marrow port of XP Tome (`bl4ckscor3/XP-Tome` v2.5.2).
+//
+// The Marrow mod ID and Blood package name are `xptome`, while the Minecraft
+// resource namespace stays `xpbook` to match upstream IDs, recipes, tags,
+// advancements, and translations.
+
+/// Canonical Marrow mod identifier (`marrow.blood` `id`).
+pub const MOD_ID: str = "xptome"
+
+/// Canonical upstream Minecraft resource namespace (`assets/xpbook`, `data/xpbook`).
+pub const RES_NS: str = "xpbook"
+
+/// Item path for the XP Tome (`xpbook:xp_tome`).
+pub const ITEM_XP_TOME: str = "xp_tome"
+
+/// Item path for the deprecated legacy XP Book (`xpbook:xp_book`).
+pub const ITEM_XP_BOOK: str = "xp_book"
+
+/// Full registry ID for the XP Tome.
+pub const ID_XP_TOME: str = "xpbook:xp_tome"
+
+/// Full registry ID for the deprecated legacy XP Book.
+pub const ID_XP_BOOK: str = "xpbook:xp_book"
+
+/// Vanilla creative tab namespace.
+pub const VANILLA_NS: str = "minecraft"
+
+/// Primary vanilla creative tab receiving `xpbook:xp_tome` (upstream also inserts into `ingredients`; see `GAP-XPT-06`).
+pub const TAB_FUNCTIONAL_BLOCKS: str = "functional_blocks"
+
+/// Secondary vanilla creative tab in upstream `XPTome.ingredientsCreativeTabEntry` (pending `GAP-XPT-06`).
+pub const TAB_INGREDIENTS: str = "ingredients"
+
+/// Default maximum XP capacity (`1395` points, equal to 30 full levels from 0).
+pub const DEFAULT_MAX_XP: i32 = 1395i32
+
+/// Fixed capacity of the deprecated legacy `xpbook:xp_book` item (`1395` points).
+pub const OLD_MAX_STORAGE: i32 = 1395i32
+
+/// Minimum allowed `max_xp` config or component value.
+pub const MIN_MAX_XP: i32 = 1i32
+
+/// Maximum allowed `max_xp` config or component value (`Integer.MAX_VALUE`).
+pub const MAX_XP_LIMIT: i32 = 2_147_483_647i32
+
+/// Vanilla `Item.MAX_BAR_WIDTH` in GUI pixels.
+pub const MAX_BAR_WIDTH: i32 = 13i32
+
+/// Player inventory slot index for the offhand (`Inventory.SLOT_OFFHAND`).
+pub const SLOT_OFFHAND: u16 = 40u16
+
+/// Reserved invalid `meta_id` sentinel (`ComponentInternBridge.META_ID_INVALID`).
+pub const META_ID_INVALID: u32 = 0xFFFF_FFFFu32
+
+/// `minecraft:custom_data` key storing non-negative stored XP (`TAG_Int`).
+pub const KEY_STORED_XP: str = "xpbook:stored_xp"
+
+/// `minecraft:custom_data` key overriding maximum XP capacity (`TAG_Int`, `>= 1`).
+pub const KEY_MAX_XP: str = "xpbook:max_xp"
+
+/// `minecraft:custom_data` key overriding retrieval percentage (`TAG_Double`, `0.0..=1.0`).
+pub const KEY_RETRIEVAL_PCT: str = "xpbook:retrieval_percentage"
+
+/// `minecraft:custom_data` key overriding XP orb retrieval (`TAG_Byte`, `0` or `1`).
+pub const KEY_RETRIEVE_ORBS: str = "xpbook:retrieve_xp_orbs"
+
+/// `minecraft:custom_data` key overriding retrieve-until-next-level (`TAG_Byte`, `0` or `1`).
+pub const KEY_RETRIEVE_NEXT: str = "xpbook:retrieve_until_next_level"
+
+/// `minecraft:custom_data` key overriding store-until-previous-level (`TAG_Byte`, `0` or `1`).
+pub const KEY_STORE_PREV: str = "xpbook:store_until_previous_level"
+
+/// Legacy pre-1.20.5 NBT tag key migrated by upstream `ItemStackComponentizationFixMixin`.
+pub const KEY_LEGACY_XP: str = "xp"
+
+/// Vanilla `MCP1` component key controlling conditional enchantment glint (`stored_xp > 0`).
+pub const KEY_GLINT_OVERRIDE: str = "minecraft:enchantment_glint_override"
+
+/// Sound event played when storing XP into a tome.
+pub const SOUND_XP_ORB_PICKUP: str = "minecraft:entity.experience_orb.pickup"
+
+/// Sound event played when retrieving XP directly from a tome.
+pub const SOUND_PLAYER_LEVELUP: str = "minecraft:entity.player.levelup"
+
+/// Sound event played when converting a legacy `xpbook:xp_book` into `xpbook:xp_tome`.
+pub const SOUND_CHICKEN_EGG: str = "minecraft:entity.chicken.egg"
+
+/// S2C network channel name for syncing server default config values to clients.
+pub const NET_CHANNEL_CONFIG_SYNC: str = "xptome:config_sync"
+
+/// Precomputed `xxh64` hashes used on interaction and networking paths.
+@derive(Copy, Eq)
+pub struct CachedHashes {
+    /// `xxh64("xpbook:xp_tome", 0)`.
+    pub item_xp_tome: u64
+    /// `xxh64("xpbook:xp_book", 0)`.
+    pub item_xp_book: u64
+    /// `xxh64("minecraft:entity.experience_orb.pickup", 0)`.
+    pub sound_orb_pickup: u64
+    /// `xxh64("minecraft:entity.player.levelup", 0)`.
+    pub sound_levelup: u64
+    /// `xxh64("minecraft:entity.chicken.egg", 0)`.
+    pub sound_chicken_egg: u64
+    /// `xxh64("xptome:config_sync", 0)`.
+    pub sync_channel: u64
+}
+
+/// Computes all `CachedHashes` once during state initialization.
+@budget(max_heap_allocs: 0)
+pub fn cached_hashes_new() -> CachedHashes {
+    CachedHashes {
+        item_xp_tome: marrow.channel_hash(ID_XP_TOME)
+        item_xp_book: marrow.channel_hash(ID_XP_BOOK)
+        sound_orb_pickup: marrow.channel_hash(SOUND_XP_ORB_PICKUP)
+        sound_levelup: marrow.channel_hash(SOUND_PLAYER_LEVELUP)
+        sound_chicken_egg: marrow.channel_hash(SOUND_CHICKEN_EGG)
+        sync_channel: marrow.channel_hash(NET_CHANNEL_CONFIG_SYNC)
+    }
+}
+
+/// Returns the `xxh64` hash of `xpbook:xp_tome`.
+@budget(max_heap_allocs: 0)
+pub fn xp_tome_hash() -> u64 {
+    marrow.channel_hash(ID_XP_TOME)
+}
+
+/// Returns the `xxh64` hash of `xpbook:xp_book`.
+@budget(max_heap_allocs: 0)
+pub fn xp_book_hash() -> u64 {
+    marrow.channel_hash(ID_XP_BOOK)
+}
+
+priv fn make_tome_item_def(flags: u32, tab_id: u32) -> content.ItemDef {
+    content.ItemDef {
+        id_hash: 0u64
+        name_off: 0u32
+        name_len: 0u32
+        max_stack: 1u16
+        durability: 0u32
+        rarity: content.RARITY_COMMON
+        category: content.ITEM_PLAIN
+        attack_dmg: 0.0f32
+        attack_speed: 0.0f32
+        mining_speed: 0.0f32
+        harvest_tier: 0u8
+        enchantability: 0u16
+        armor_slot: content.ARMOR_NONE
+        armor_pts: 0.0f32
+        toughness: 0.0f32
+        knockback_res: 0.0f32
+        energy_cap: 0u64
+        nutrition: 0u16
+        saturation: 0.0f32
+        flags: flags
+        block_id: 0u32
+        model_id: 0u32
+        tab_id: tab_id
+    }
+}
+
+/// Registers `xpbook:xp_tome` (in vanilla `minecraft:functional_blocks`) and the
+/// hidden legacy `xpbook:xp_book` conversion item into `pack`.
+pub fn register_content(mut pack: content.ContentPackBuilder) {
+    let tab_def: content.CreativeTabDef = content.CreativeTabDef {
+        id_hash: 0u64
+        name_off: 0u32
+        name_len: 0u32
+        title_off: 0u32
+        title_len: 0u32
+        icon_item_id: content.CREATIVE_TAB_ICON_NONE
+        sort_order: 0u16
+        flags: 0u16
+    }
+    // Existing vanilla tab: Mc264Adapter appends linked items to `minecraft:functional_blocks`
+    // and its search tab without creating a duplicate tab.
+    pack.add_creative_tab(VANILLA_NS, TAB_FUNCTIONAL_BLOCKS, "", tab_def)
+
+    // `xpbook:xp_tome`: non-stackable, non-damageable; glint is attached dynamically via
+    // `minecraft:enchantment_glint_override` whenever `stored_xp > 0`.
+    pack.add_item_in_tab(
+        RES_NS,
+        ITEM_XP_TOME,
+        make_tome_item_def(0u32, content.CREATIVE_TAB_UNASSIGNED),
+        VANILLA_NS,
+        TAB_FUNCTIONAL_BLOCKS,
+    )
+
+    // Deprecated legacy `xpbook:xp_book`: hidden from creative tabs; right-click converts
+    // to `xpbook:xp_tome`.
+    pack.add_item(
+        RES_NS,
+        ITEM_XP_BOOK,
+        make_tome_item_def(content.ITEM_GLINT, content.CREATIVE_TAB_HIDDEN),
+    )
+}
