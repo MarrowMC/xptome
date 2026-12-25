@@ -3,13 +3,30 @@
 Mod {
     id: "xptome"
     name: "XP Tome (Unofficial Marrow Port)"
-    version: "0.0.2"
+    version: "0.0.3"
     side: .Both
     sdk: "^0.3.8"
     mc: ["26.4.1"]
     license: "MIT"
-    authors: ["MarrowMC contributors"]
+    description: "Adds a craftable book that stores and retrieves a configurable amount of XP, with an always-visible fill bar, dynamic tooltips, and optional XP orb retrieval for Mending. Unofficial Marrow port of bl4ckscor3/XP-Tome (v2.5.2)."
+    icon: "assets/xpbook/icon.png"
     repo: "https://github.com/MarrowMC/xptome"
+    homepage: "https://github.com/MarrowMC/xptome"
+    issues: "https://github.com/MarrowMC/xptome/issues"
+    authors: ["MarrowMC", "bl4ckscor3 (upstream)"]
+    contributors: [
+        Credit { name: "MarrowMC (unofficial port)", role: "Author", homepage: "https://github.com/MarrowMC/xptome" },
+        Credit { name: "bl4ckscor3 (upstream)", role: "Author", homepage: "https://github.com/bl4ckscor3/XP-Tome" },
+        Credit { name: "Open Mods (upstream XP math)", role: "Contributor" },
+    ]
+    links: [
+        Link { key: "Upstream", url: "https://github.com/bl4ckscor3/XP-Tome" },
+        Link { key: "modmenu.modrinth", url: "https://modrinth.com/mod/xp-tome" },
+        Link { key: "modmenu.curseforge", url: "https://www.curseforge.com/minecraft/mc-mods/xp-tome" },
+    ]
+    namespaces: ["xpbook"]
+    has_config_screen: true
+    update_checker: true
     caps: [.WorldRead, .WorldWrite, .Save, .Hud, .Input, .Assets, .Net]
     hooks: [
         .Init,
@@ -24,6 +41,72 @@ Mod {
         .ConfigReload,
         .CommandExec,
         .ClientCommand,
+        .ScreenLifecycle,
+    ]
+    commands: [
+        Command {
+            name: "xptome"
+            side: .Server
+            perm_level: 0
+            executable: true
+            children: [
+                "config",
+                "status",
+                "help",
+                Literal {
+                    name: "get"
+                    executable: false
+                    children: [
+                        Arg {
+                            name: "key"
+                            kind: .Word
+                            executable: true
+                            suggestions: [
+                                "max_xp",
+                                "retrieval_percentage",
+                                "retrieve_xp_orbs",
+                                "retrieve_until_next_level",
+                                "store_until_previous_level",
+                            ]
+                        },
+                    ]
+                },
+                Literal {
+                    name: "set"
+                    perm_level: 2
+                    executable: false
+                    children: [
+                        Literal {
+                            name: "max_xp"
+                            executable: false
+                            children: [Arg { name: "value", kind: .Int, executable: true }]
+                        },
+                        Literal {
+                            name: "retrieval_percentage"
+                            executable: false
+                            children: [Arg { name: "value", kind: .Double, executable: true }]
+                        },
+                        Literal {
+                            name: "retrieve_xp_orbs"
+                            executable: false
+                            children: [Arg { name: "value", kind: .Bool, executable: true }]
+                        },
+                        Literal {
+                            name: "retrieve_until_next_level"
+                            executable: false
+                            children: [Arg { name: "value", kind: .Bool, executable: true }]
+                        },
+                        Literal {
+                            name: "store_until_previous_level"
+                            executable: false
+                            children: [Arg { name: "value", kind: .Bool, executable: true }]
+                        },
+                    ]
+                },
+                Literal { name: "reload", perm_level: 2, executable: true },
+                Literal { name: "reset", perm_level: 2, executable: true },
+            ]
+        },
     ]
     include_c_tags: true
     deps: []

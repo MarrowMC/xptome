@@ -1221,3 +1221,97 @@ test "simhost_lifecycle_ui_two_step_escape_and_net" {
         on_shutdown()
     }
 }
+
+test "simhost_screen_lifecycle_open_config_and_close" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    provide { marrow.SimHost(sim) } {
+        on_init()
+
+        // OPEN_CONFIG targeting another mod must be ignored.
+        let other_ev: marrow.ScreenLifecycleEvent = marrow.ScreenLifecycleEvent {
+            kind: marrow.SCREEN_EVENT_OPEN_CONFIG
+            screen_kind: 0u32
+            flags: marrow.SCREEN_EV_IN_WORLD
+            width: 0u16
+            height: 0u16
+            class_hash: 0u64
+            parent_class_hash: 0u64
+            target_mod_hash: marrow.channel_hash("other_mod")
+        }
+        marrow.sim_set_screen_event(sim, .Some(other_ev))
+        on_screen_lifecycle()
+        if marrow.state_try_claim<StateAnchor>() is .Ready { lease } {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+            assert !sl[0u64].config_open
+            marrow.state_release<StateAnchor>(move lease)
+        }
+
+        // OPEN_CONFIG targeting xptome from title screen (not in world) reloads config and opens.
+        marrow.Save.cfg_set(CFG_KEY_MAX_XP, "2920")
+        let title_ev: marrow.ScreenLifecycleEvent = marrow.ScreenLifecycleEvent {
+            kind: marrow.SCREEN_EVENT_OPEN_CONFIG
+            screen_kind: 0u32
+            flags: 0u32
+            width: 0u16
+            height: 0u16
+            class_hash: 0u64
+            parent_class_hash: 0u64
+            target_mod_hash: marrow.channel_hash(MOD_ID)
+        }
+        marrow.sim_set_screen_event(sim, .Some(title_ev))
+        on_screen_lifecycle()
+        if marrow.state_try_claim<StateAnchor>() is .Ready { lease } {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+            assert sl[0u64].config_open
+            assert sl[0u64].draft.cfg.max_xp == 2920i32
+            sl[0u64].config_seen_open = true
+            marrow.state_release<StateAnchor>(move lease)
+        }
+
+        // SCREEN_EVENT_CLOSE clears session UI when our screen is no longer active.
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+            st.gui_screen_open = false
+            st.gui_screen_id = 0u32
+        })
+        let close_ev: marrow.ScreenLifecycleEvent = marrow.ScreenLifecycleEvent {
+            kind: marrow.SCREEN_EVENT_CLOSE
+            screen_kind: 0u32
+            flags: 0u32
+            width: 0u16
+            height: 0u16
+            class_hash: 0u64
+            parent_class_hash: 0u64
+            target_mod_hash: 0u64
+        }
+        marrow.sim_set_screen_event(sim, .Some(close_ev))
+        on_screen_lifecycle()
+        if marrow.state_try_claim<StateAnchor>() is .Ready { lease } {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+            assert !sl[0u64].config_open
+            marrow.state_release<StateAnchor>(move lease)
+        }
+
+        // OPEN_CONFIG in-world (with SCREEN_EV_IN_WORLD) also opens cleanly over PauseScreen/ModMenu.
+        let world_ev: marrow.ScreenLifecycleEvent = marrow.ScreenLifecycleEvent {
+            kind: marrow.SCREEN_EVENT_OPEN_CONFIG
+            screen_kind: 0u32
+            flags: marrow.SCREEN_EV_IN_WORLD | marrow.SCREEN_EV_HAS_PARENT
+            width: 0u16
+            height: 0u16
+            class_hash: 0u64
+            parent_class_hash: 0u64
+            target_mod_hash: marrow.channel_hash(MOD_ID)
+        }
+        marrow.sim_set_screen_event(sim, .Some(world_ev))
+        on_screen_lifecycle()
+        if marrow.state_try_claim<StateAnchor>() is .Ready { lease } {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+            assert sl[0u64].config_open
+            marrow.state_release<StateAnchor>(move lease)
+        }
+
+        on_shutdown()
+    }
+}
